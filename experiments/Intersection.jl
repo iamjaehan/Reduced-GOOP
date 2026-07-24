@@ -352,9 +352,9 @@ end
 function demo(;
 	map_end = 7,
 	lane_width = 2,
-	verbose = false,
+	verbose = true,
 	rng_seed = 123,
-	random_initial_state = true,
+	random_initial_state = false,
 	debug = false,
 	use_scalarized_baseline = false,
 	use_social_equilibrium_baseline = false,
@@ -457,8 +457,8 @@ function demo(;
 	function solve_game_instance(θ; z₀, ϵ₀, max_inner_iters)
 		options = @timeit TO "solver options construction" if solver isa ReducedGOOP.InteriorPoint
 			ReducedGOOP.InteriorPointOptions(;
-				tol = 1e-3, #1e-4
-				η₀ = 2e-5, # 5e-5, 0.0 to turn off Tikhonov
+				tol = 3e-3, #1e-4
+				η₀ = 5e-5, # 5e-5, 0.0 to turn off Tikhonov
 				ϵ₀,
 				max_inner_iters,
 				max_outer_iters = 1,

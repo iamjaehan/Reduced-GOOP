@@ -47,7 +47,9 @@
       "Bash(awk '{print NR, $NF}')",
       "Bash(awk '$2 >= 0.75')",
       "Bash(awk '$1 > 300 && $2 >= 0.75')",
-      "Bash(pkill -f \"run_verbose.jl\")"
+      "Bash(pkill -f \"run_verbose.jl\")",
+      "Bash(julia --project=experiments /private/tmp/claude-501/-Users-iamjaehan-main-Reduced-GOOP/55ee547e-4c2e-4455-b821-81e3b5cb533f/scratchpad/diagnose3.jl)",
+      "Bash(echo \"EXIT: $?\")"
     ],
     "additionalDirectories": [
       "/private/tmp"

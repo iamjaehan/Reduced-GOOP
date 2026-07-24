@@ -145,3 +145,7 @@ function single_integrator_2d(z, t; Δt, state_dimension = 2, control_dimension 
 	x_pred = x_t .+ Δt .* u_t
 	return x_tp1 - x_pred
 end
+
+function single_integrator_2d_step(x, u; Δt)
+	x .+ Δt .* u
+end
