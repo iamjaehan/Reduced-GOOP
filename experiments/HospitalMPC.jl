@@ -23,6 +23,11 @@ const DUAL_WARMSTART_MODES = (
 	:all_except_innermost_stationarity,
 )
 
+const PRIMAL_WARMSTART_MODES = (
+	:shift,
+	:straight_line,
+)
+
 function run_mpc(;
 	total_time = 5.0,
 	Δt = 0.05,
@@ -40,12 +45,8 @@ function run_mpc(;
 	make_gif = true, # combine the per-step plan plots into an animated GIF after the run
 	gif_fps = 20,
 	warmstart_speed_scale = nothing, # per-player scale on warmstart speed; defaults to 0.5 (of v_max) for every player
-	# `:primal_only` resets every non-primal variable each step; `:equality_duals`
-	# carries the equality-constraint duals λ; `:all_except_innermost_stationarity`
-	# carries every dual/stationarity variable except the ψ segments targeting the
-	# innermost (highest-priority) preference level. Only primals are horizon-
-	# shifted (see `shift_and_extend_warmstart`); ported from Robotic_arm_receding.jl.
 	dual_warmstart = :primal_only,
+	primal_warmstart = :shift,
 )
 	dual_warmstart in DUAL_WARMSTART_MODES || throw(
 		ArgumentError(
@@ -53,15 +54,21 @@ function run_mpc(;
 			"$(join(DUAL_WARMSTART_MODES, ", ")).",
 		),
 	)
-	# num_players = 3
-	# urgency_levels = [1, 0, 0] # agent 1 = emergency robot; agents 2, 3 = routine, equal priority
-	# initial_states = [[-2.0, 0.0], [0.0, -2.2], [0.3, 2.0]]
-	# goal_positions = [[2.0, 0.0], [0.0, 2.0], [0.3, -2.0]]
+	primal_warmstart in PRIMAL_WARMSTART_MODES || throw(
+		ArgumentError(
+			"Unknown primal_warmstart mode $(primal_warmstart); expected one of " *
+			"$(join(PRIMAL_WARMSTART_MODES, ", ")).",
+		),
+	)
+	num_players = 3
+	urgency_levels = [1, 0, 0] # agent 1 = emergency robot; agents 2, 3 = routine, equal priority
+	initial_states = [[-2.0, 0.0], [0.0, -2.2], [0.3, 2.0]]
+	goal_positions = [[2.0, 0.0], [0.0, 2.0], [0.3, -2.0]]
 
-	num_players = 4
-	urgency_levels = [2, 1, 1, 0] # agent 1 = emergency robot; agents 2, 3 = routine, equal priority
-	initial_states = [[-2.0, 0.0], [0.0, -2.2], [0.3, 2.0], [2.0,1.5]]
-	goal_positions = [[2.0, 0.0], [0.0, 2.0], [0.3, -2.0], [-1.0, -1.0]]
+	# num_players = 4
+	# urgency_levels = [2, 1, 1, 0] # agent 1 = emergency robot; agents 2, 3 = routine, equal priority
+	# initial_states = [[-2.0, 0.0], [0.0, -2.2], [0.3, 2.0], [2.0,1.5]]
+	# goal_positions = [[2.0, 0.0], [0.0, 2.0], [0.3, -2.0], [-1.0, -1.0]]
 	# initial_states = [[-2.0, 0.0], [0.0, -2.2], [0.3, 2.0], [1.0,-1.5]]
 	# goal_positions = [[2.0, 0.0], [0.0, 2.0], [0.3, -2.0], [-1.0, -1.5]]
 	# initial_states = [[-2.0, 0.0], [0.0, -2.2], [0.3, 2.0], [2.0,-0.5]]
@@ -251,16 +258,28 @@ function run_mpc(;
 		Hospital.CairoMakie.ylims!(step_ax, fixed_ylim...)
 		Hospital.CairoMakie.save(joinpath(steps_dir, "step_$(step_tag)_plan.pdf"), step_fig)
 
-		shifted_primal = shift_and_extend_warmstart(
-			strategies,
-			next_states,
-			goal_positions,
-			Δt,
-			v_max,
-			planning_horizon,
-			num_players,
-			speed_scale,
-		)
+		shifted_primal = if primal_warmstart === :shift
+			shift_and_extend_warmstart(
+				strategies,
+				next_states,
+				goal_positions,
+				Δt,
+				v_max,
+				planning_horizon,
+				num_players,
+				speed_scale,
+			)
+		else
+			Hospital.build_straight_line_warmstart(
+				num_players,
+				planning_horizon,
+				next_states,
+				goal_positions,
+				Δt;
+				v_max,
+				speed_scale,
+			)
+		end
 		z₀ = build_receding_warmstart(shifted_primal, z, GOOP_kkt_system, dual_warmstart)
 		current_states = next_states
 	end
