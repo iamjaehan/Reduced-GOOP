@@ -18,14 +18,14 @@ include(joinpath(@__DIR__, "Hospital.jl"))
 using .Hospital
 
 function run_mpc(;
-	total_time = 1.0,
-	Δt = 0.1,
-	planning_horizon = 4,
-	v_max = 3.0,
+	total_time = 5.0,
+	Δt = 0.05,
+	planning_horizon = 30,
+	v_max = 1,
 	urgency_clearance = 0.5,
 	interference_formula = :pointwise, # :pointwise (recommended) or :cpa (legacy, kept for comparison)
-	safety_radius = fill(0.3, 3),
-	goop_version = :complete,
+	safety_radius = fill(0.3, 4),
+	goop_version = :reduced,
 	max_inner_iters = 100,
 	verbose = false,
 	debug = false,
@@ -36,13 +36,18 @@ function run_mpc(;
 	make_gif = true, # combine the per-step plan plots into an animated GIF after the run
 	gif_fps = 5,
 	warmstart_speed_scale = nothing, # per-player scale on warmstart speed; defaults to 0.5 (of v_max) for every player
-	stagnation_patience = 3, # stop early if kkt_error fails to improve on its best-seen value for this many consecutive steps
-	stagnation_tolerance = 0.05, # relative wobble around the best-seen kkt_error that still counts as "no regression" (avoids false triggers from noise-level fluctuations)
 )
-	num_players = 3
-	urgency_levels = [1, 0, 0] # agent 1 = emergency robot; agents 2, 3 = routine, equal priority
-	initial_states = [[-2.0, 0.0], [0.0, -2.2], [1.0, 2.0]]
-	goal_positions = [[2.0, 0.0], [0.0, 2.0], [1.0, -2.0]]
+	# num_players = 3
+	# urgency_levels = [1, 0, 0] # agent 1 = emergency robot; agents 2, 3 = routine, equal priority
+	# initial_states = [[-2.0, 0.0], [0.0, -2.2], [0.3, 2.0]]
+	# goal_positions = [[2.0, 0.0], [0.0, 2.0], [0.3, -2.0]]
+
+	num_players = 4
+	urgency_levels = [2, 1, 1, 0] # agent 1 = emergency robot; agents 2, 3 = routine, equal priority
+	initial_states = [[-2.0, 0.0], [0.0, -2.2], [0.3, 2.0], [1.0,1.5]]
+	goal_positions = [[2.0, 0.0], [0.0, 2.0], [0.3, -2.0], [-1.0, -1.5]]
+	# initial_states = [[-2.0, 0.0], [0.0, -2.2], [0.3, 2.0], [1.0,-1.5]]
+	# goal_positions = [[2.0, 0.0], [0.0, 2.0], [0.3, -2.0], [-1.0, -1.5]]
 
 	num_mpc_steps = round(Int, total_time / Δt)
 	num_mpc_steps > 0 || error("total_time / Δt must be at least 1.")
@@ -120,6 +125,7 @@ function run_mpc(;
 	closed_loop_controls = [Vector{Float64}[] for _ in 1:num_players]
 	step_statuses = Symbol[]
 	step_kkt_errors = Float64[]
+	step_solve_hz = Float64[]
 
 	run_dir = Hospital.prepare_hospital_output_dir(debug)
 	steps_dir = joinpath(run_dir, "steps")
@@ -134,11 +140,6 @@ function run_mpc(;
 	fixed_xlim = (minimum(p[1] for p in all_points) - margin, maximum(p[1] for p in all_points) + margin)
 	fixed_ylim = (minimum(p[2] for p in all_points) - margin, maximum(p[2] for p in all_points) + margin)
 
-	best_kkt_error = Inf
-	best_step = 0
-	no_improve_streak = 0
-	stagnation_triggered = false
-
 	for step in 1:num_mpc_steps
 		θ = vcat(
 			(
@@ -148,7 +149,7 @@ function run_mpc(;
 		)
 
 		Hospital.reset_timer!(Hospital.TO)
-		output = Hospital.ReducedGOOP.solve(
+		solve_time = @elapsed output = Hospital.ReducedGOOP.solve(
 			Hospital.ReducedGOOP.InteriorPoint(),
 			GOOP_kkt_system,
 			θ;
@@ -156,28 +157,20 @@ function run_mpc(;
 			options,
 		)
 		(; status, x, kkt_error) = output
+		solve_hz = 1 / solve_time
 		push!(step_statuses, status)
 		push!(step_kkt_errors, kkt_error)
+		push!(step_solve_hz, solve_hz)
 		println(
-			"[MPC step $(step)/$(num_mpc_steps)] status = $(status), kkt_error = $(round(kkt_error; sigdigits = 4))",
+			"[MPC step $(step)/$(num_mpc_steps)] status = $(status), kkt_error = $(round(kkt_error; sigdigits = 4)), solve_time = $(round(solve_time; sigdigits = 4))s ($(round(solve_hz; sigdigits = 4)) Hz)",
 		)
 
 		step_tag_for_log = lpad(step, 3, '0')
 		open(joinpath(steps_dir, "step_$(step_tag_for_log)_console.log"), "w") do io
-			println(io, "MPC step $(step)/$(num_mpc_steps): status = $(status), kkt_error = $(kkt_error)")
+			println(io, "MPC step $(step)/$(num_mpc_steps): status = $(status), kkt_error = $(kkt_error), solve_time = $(solve_time)s ($(solve_hz) Hz)")
 			println(io, "\nTiming summary (this step's solve only -- reset before each step, so this is NOT cumulative):")
 			show(io, Hospital.TO)
 			println(io)
-		end
-
-		if kkt_error < best_kkt_error
-			best_kkt_error = kkt_error
-			best_step = step
-			no_improve_streak = 0
-		elseif kkt_error <= best_kkt_error * (1 + stagnation_tolerance)
-			no_improve_streak = 0 # within noise tolerance of the best-seen value; not a real regression
-		else
-			no_improve_streak += 1
 		end
 
 		strategies = Hospital.extract_player_strategies(
@@ -205,6 +198,8 @@ function run_mpc(;
 				"step" => step,
 				"status" => status,
 				"kkt_error" => kkt_error,
+				"solve_time" => solve_time,
+				"solve_hz" => solve_hz,
 				"current_state" => current_states,
 				"next_state" => next_states,
 				"applied_control" => applied_controls,
@@ -236,22 +231,6 @@ function run_mpc(;
 			speed_scale,
 		)
 		current_states = next_states
-
-		if no_improve_streak >= stagnation_patience
-			@warn "MPC stalled: kkt_error has not improved for $(stagnation_patience) consecutive steps (best was step $(best_step), kkt_error = $(round(best_kkt_error; sigdigits = 4))). Stopping early at step $(step)."
-			stagnation_triggered = true
-			break
-		end
-	end
-
-	if stagnation_triggered && best_step < length(step_kkt_errors)
-		println(
-			"Truncating MPC output to best-performing step $(best_step)/$(length(step_kkt_errors)) (kkt_error = $(round(best_kkt_error; sigdigits = 4))).",
-		)
-		closed_loop_positions = [pos[1:(best_step + 1)] for pos in closed_loop_positions]
-		closed_loop_controls = [ctrl[1:best_step] for ctrl in closed_loop_controls]
-		step_statuses = step_statuses[1:best_step]
-		step_kkt_errors = step_kkt_errors[1:best_step]
 	end
 
 	fig, ax = plot_mpc_trajectories(; closed_loop_positions, initial_states, goal_positions, urgency_levels, urgency_clearance, safety_radius)
@@ -266,6 +245,7 @@ function run_mpc(;
 			"closed_loop_controls" => closed_loop_controls,
 			"step_statuses" => step_statuses,
 			"step_kkt_errors" => step_kkt_errors,
+			"step_solve_hz" => step_solve_hz,
 			"initial_states" => initial_states,
 			"goal_positions" => goal_positions,
 			"urgency_levels" => urgency_levels,
@@ -277,7 +257,7 @@ function run_mpc(;
 
 	make_gif && _build_mpc_animation(steps_dir, run_dir; fps = gif_fps)
 
-	(; closed_loop_positions, closed_loop_controls, step_statuses, step_kkt_errors, run_dir)
+	(; closed_loop_positions, closed_loop_controls, step_statuses, step_kkt_errors, step_solve_hz, run_dir)
 end
 
 """
