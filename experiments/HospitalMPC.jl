@@ -17,14 +17,18 @@ module HospitalMPC
 include(joinpath(@__DIR__, "Hospital.jl"))
 using .Hospital
 
+const DUAL_WARMSTART_MODES = (
+	:primal_only,
+	:equality_duals,
+	:all_except_innermost_stationarity,
+)
+
 function run_mpc(;
 	total_time = 5.0,
 	Δt = 0.05,
-	planning_horizon = 30,
+	planning_horizon = 20,
 	v_max = 1,
-	urgency_clearance = 0.5,
-	interference_formula = :pointwise, # :pointwise (recommended) or :cpa (legacy, kept for comparison)
-	safety_radius = fill(0.3, 4),
+	safety_radius = fill(0.4, 4),
 	goop_version = :reduced,
 	max_inner_iters = 100,
 	verbose = false,
@@ -34,9 +38,21 @@ function run_mpc(;
 	kkt_codegen = :fast_differentiation,
 	fd_codegen_chunk_size = 128, # bounds RuntimeGeneratedFunction size for :fast_differentiation codegen
 	make_gif = true, # combine the per-step plan plots into an animated GIF after the run
-	gif_fps = 5,
+	gif_fps = 20,
 	warmstart_speed_scale = nothing, # per-player scale on warmstart speed; defaults to 0.5 (of v_max) for every player
+	# `:primal_only` resets every non-primal variable each step; `:equality_duals`
+	# carries the equality-constraint duals λ; `:all_except_innermost_stationarity`
+	# carries every dual/stationarity variable except the ψ segments targeting the
+	# innermost (highest-priority) preference level. Only primals are horizon-
+	# shifted (see `shift_and_extend_warmstart`); ported from Robotic_arm_receding.jl.
+	dual_warmstart = :primal_only,
 )
+	dual_warmstart in DUAL_WARMSTART_MODES || throw(
+		ArgumentError(
+			"Unknown dual_warmstart mode $(dual_warmstart); expected one of " *
+			"$(join(DUAL_WARMSTART_MODES, ", ")).",
+		),
+	)
 	# num_players = 3
 	# urgency_levels = [1, 0, 0] # agent 1 = emergency robot; agents 2, 3 = routine, equal priority
 	# initial_states = [[-2.0, 0.0], [0.0, -2.2], [0.3, 2.0]]
@@ -44,10 +60,12 @@ function run_mpc(;
 
 	num_players = 4
 	urgency_levels = [2, 1, 1, 0] # agent 1 = emergency robot; agents 2, 3 = routine, equal priority
-	initial_states = [[-2.0, 0.0], [0.0, -2.2], [0.3, 2.0], [1.0,1.5]]
-	goal_positions = [[2.0, 0.0], [0.0, 2.0], [0.3, -2.0], [-1.0, -1.5]]
+	initial_states = [[-2.0, 0.0], [0.0, -2.2], [0.3, 2.0], [2.0,1.5]]
+	goal_positions = [[2.0, 0.0], [0.0, 2.0], [0.3, -2.0], [-1.0, -1.0]]
 	# initial_states = [[-2.0, 0.0], [0.0, -2.2], [0.3, 2.0], [1.0,-1.5]]
 	# goal_positions = [[2.0, 0.0], [0.0, 2.0], [0.3, -2.0], [-1.0, -1.5]]
+	# initial_states = [[-2.0, 0.0], [0.0, -2.2], [0.3, 2.0], [2.0,-0.5]]
+	# goal_positions = [[2.0, 0.0], [0.0, 2.0], [0.3, -2.0], [-2.0, -0.5]]
 
 	num_mpc_steps = round(Int, total_time / Δt)
 	num_mpc_steps > 0 || error("total_time / Δt must be at least 1.")
@@ -59,8 +77,6 @@ function run_mpc(;
 		planning_horizon,
 		v_max,
 		safety_radius,
-		urgency_clearance,
-		interference_formula,
 	)
 
 	kkt_generators = Dict(
@@ -87,6 +103,22 @@ function run_mpc(;
 		fd_codegen_chunk_size,
 	)
 	println("[MPC] KKT Dimension: ", GOOP_kkt_system.kkt_dimension)
+
+	total_equality_stationarity_dual_count =
+		length(GOOP_kkt_system.all_equality_stationarity_dual_dims)
+	selected_dual_count = if dual_warmstart === :primal_only
+		0
+	elseif dual_warmstart === :equality_duals
+		length(GOOP_kkt_system.equality_constraint_dual_dims)
+	else
+		total_equality_stationarity_dual_count -
+		length(GOOP_kkt_system.innermost_stationarity_dual_dims)
+	end
+	println(
+		"[MPC] dual warm-start mode: $(dual_warmstart) " *
+		"($(selected_dual_count)/$(total_equality_stationarity_dual_count) " *
+		"equality/stationarity dual coordinates carried between steps)",
+	)
 
 	primal_dimension = (state_dimension + control_dimension) * planning_horizon
 
@@ -156,7 +188,7 @@ function run_mpc(;
 			z₀,
 			options,
 		)
-		(; status, x, kkt_error) = output
+		(; status, x, z, kkt_error) = output
 		solve_hz = 1 / solve_time
 		push!(step_statuses, status)
 		push!(step_kkt_errors, kkt_error)
@@ -213,14 +245,13 @@ function run_mpc(;
 			initial_states = current_states,
 			goal_positions,
 			urgency_levels,
-			urgency_clearance,
 			safety_radius,
 		)
 		Hospital.CairoMakie.xlims!(step_ax, fixed_xlim...)
 		Hospital.CairoMakie.ylims!(step_ax, fixed_ylim...)
 		Hospital.CairoMakie.save(joinpath(steps_dir, "step_$(step_tag)_plan.pdf"), step_fig)
 
-		z₀ = shift_and_extend_warmstart(
+		shifted_primal = shift_and_extend_warmstart(
 			strategies,
 			next_states,
 			goal_positions,
@@ -230,10 +261,11 @@ function run_mpc(;
 			num_players,
 			speed_scale,
 		)
+		z₀ = build_receding_warmstart(shifted_primal, z, GOOP_kkt_system, dual_warmstart)
 		current_states = next_states
 	end
 
-	fig, ax = plot_mpc_trajectories(; closed_loop_positions, initial_states, goal_positions, urgency_levels, urgency_clearance, safety_radius)
+	fig, ax = plot_mpc_trajectories(; closed_loop_positions, initial_states, goal_positions, urgency_levels, safety_radius)
 	Hospital.CairoMakie.xlims!(ax, fixed_xlim...)
 	Hospital.CairoMakie.ylims!(ax, fixed_ylim...)
 	Hospital.CairoMakie.save(joinpath(run_dir, "mpc_trajectories.pdf"), fig)
@@ -251,6 +283,7 @@ function run_mpc(;
 			"urgency_levels" => urgency_levels,
 			"Δt" => Δt,
 			"total_time" => total_time,
+			"dual_warmstart" => dual_warmstart,
 		),
 	)
 	println("Saved MPC closed-loop trajectory to $(run_dir) (per-step solves in $(steps_dir))")
@@ -289,6 +322,52 @@ function _build_mpc_animation(steps_dir, run_dir; fps = 3)
 	)
 	println("Saved MPC animation ($(fps)Hz) to $(gif_path)")
 	gif_path
+end
+
+"""
+	build_receding_warmstart(shifted_primal, previous_z, kkt_system, mode)
+
+Assemble the next MPC warm start (ported from `Robotic_arm_receding.jl`).
+Primals are shifted separately (via `shift_and_extend_warmstart`); selected
+equality and stationarity duals retain their existing flat coordinates from
+the previous step's full solution `previous_z`. All other variables use the
+same defaults as `ReducedGOOP.solve` (zero, with positive slacks/inequality
+duals).
+"""
+function build_receding_warmstart(shifted_primal, previous_z, kkt_system, mode::Symbol)
+	mode in DUAL_WARMSTART_MODES ||
+		throw(ArgumentError("Unknown dual_warmstart mode $(mode)."))
+	length(shifted_primal) == length(kkt_system.primal_dims) || throw(
+		DimensionMismatch(
+			"Shifted primal has length $(length(shifted_primal)); " *
+			"expected $(length(kkt_system.primal_dims)).",
+		),
+	)
+	length(previous_z) == kkt_system.variable_dimension || throw(
+		DimensionMismatch(
+			"Previous KKT point has length $(length(previous_z)); " *
+			"expected $(kkt_system.variable_dimension).",
+		),
+	)
+
+	mode === :primal_only && return copy(shifted_primal)
+
+	T = promote_type(eltype(shifted_primal), eltype(previous_z))
+	warmstart = zeros(T, kkt_system.variable_dimension)
+	warmstart[kkt_system.preference_slack_dims] .= one(T)
+	warmstart[kkt_system.interior_point_slack_dims] .= one(T)
+	warmstart[kkt_system.inequality_constraint_dual_dims] .= one(T)
+	warmstart[kkt_system.primal_dims] .= shifted_primal
+	if mode === :equality_duals
+		dims = kkt_system.equality_constraint_dual_dims
+		warmstart[dims] .= previous_z[dims]
+	else
+		# Carry all equality/stationarity duals except those tied to the innermost level.
+		dims = kkt_system.all_equality_stationarity_dual_dims
+		warmstart[dims] .= previous_z[dims]
+		warmstart[kkt_system.innermost_stationarity_dual_dims] .= zero(T)
+	end
+	warmstart
 end
 
 function shift_and_extend_warmstart(strategies, next_states, goal_positions, Δt, v_max, planning_horizon, num_players, speed_scale)
@@ -332,7 +411,7 @@ function shift_and_extend_warmstart(strategies, next_states, goal_positions, Δt
 	warmstart
 end
 
-function plot_mpc_trajectories(; closed_loop_positions, initial_states, goal_positions, urgency_levels, urgency_clearance = nothing, safety_radius = nothing)
+function plot_mpc_trajectories(; closed_loop_positions, initial_states, goal_positions, urgency_levels, safety_radius = nothing)
 	num_players = length(closed_loop_positions)
 	palette = [:crimson, :dodgerblue, :seagreen, :darkorange, :purple]
 	colors = palette[mod1.(1:num_players, length(palette))]
@@ -378,34 +457,12 @@ function plot_mpc_trajectories(; closed_loop_positions, initial_states, goal_pos
 		push!(legend_labels, "Agent $(i) (urgency $(urgency_levels[i]))")
 	end
 
-	if !isnothing(urgency_clearance)
-		"""
-		One circle per player, centered at their *current* (most recent) closed-
-		loop position, radius = clearance/2: two agents' circles overlap exactly
-		when their separation < clearance (r_i + r_j = clearance/2 + clearance/2),
-		so overlapping circles visually flag a clearance violation *right now*.
-		"""
-		θ_circle = range(0, 2π; length = 100)
-		radius = urgency_clearance / 2
-		for i in 1:num_players
-			current_position = closed_loop_positions[i][end]
-			Hospital.CairoMakie.lines!(
-				ax,
-				current_position[1] .+ radius .* cos.(θ_circle),
-				current_position[2] .+ radius .* sin.(θ_circle);
-				color = colors[i],
-				linestyle = :dot,
-				linewidth = 2,
-			)
-		end
-	end
-
 	if !isnothing(safety_radius)
 		"""
 		Physical no-overlap safety circle per player, centered at their *current*
-		(most recent) closed-loop position, radius = safety_radius[i] -- the plain
-		`shared_pairwise_collision_avoidance` clearance, distinct from (and
-		smaller than) the urgency-interference buffer above.
+		(most recent) closed-loop position, radius = safety_radius[i] -- the
+		`hierarchical_safety_violation` clearance (see Hospital.jl); whether it's
+		actually enforced for a given ordered pair depends on urgency.
 		"""
 		θ_circle = range(0, 2π; length = 100)
 		for i in 1:num_players
