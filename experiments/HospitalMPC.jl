@@ -31,9 +31,20 @@ const PRIMAL_WARMSTART_MODES = (
 function run_mpc(;
 	total_time = 5.0,
 	Δt = 0.05,
-	planning_horizon = 20,
+	planning_horizon = 40,
 	v_max = 1,
-	safety_radius = fill(0.4, 4),
+	safety_clearance = 0.5,
+	urgency_clearance = 0.8,
+	# :reduced is the default. Note: it hits a FastDifferentiation codegen bug
+	# (UndefVarError on a numbered temp variable) once the number of preference
+	# levels gets large enough — it recursively embeds each level's stationarity
+	# into the next, and deep-enough recursion trips the bug. This wasn't an
+	# issue once the highest-urgency interference tier moved into the hard floor
+	# (dropping preference levels back down), but if levels grow again (more
+	# urgency tiers, more agents), fall back to :quasi (same formulation with
+	# drop_higher_order_terms=true, which prunes the deep terms responsible) or
+	# :complete (bigger, flatter KKT system, converges worse here). See git
+	# history around 2026-07-30.
 	goop_version = :reduced,
 	max_inner_iters = 100,
 	verbose = false,
@@ -60,15 +71,15 @@ function run_mpc(;
 			"$(join(PRIMAL_WARMSTART_MODES, ", ")).",
 		),
 	)
-	num_players = 3
-	urgency_levels = [1, 0, 0] # agent 1 = emergency robot; agents 2, 3 = routine, equal priority
-	initial_states = [[-2.0, 0.0], [0.0, -2.2], [0.3, 2.0]]
-	goal_positions = [[2.0, 0.0], [0.0, 2.0], [0.3, -2.0]]
+	# num_players = 3
+	# urgency_levels = [1, 0, 0] # agent 1 = emergency robot; agents 2, 3 = routine, equal priority
+	# initial_states = [[-1.8, 0.0], [0.0, -2.2], [0.3, 2.0]]
+	# goal_positions = [[2.0, 0.0], [0.0, 2.0], [0.3, -2.0]]
 
-	# num_players = 4
-	# urgency_levels = [2, 1, 1, 0] # agent 1 = emergency robot; agents 2, 3 = routine, equal priority
-	# initial_states = [[-2.0, 0.0], [0.0, -2.2], [0.3, 2.0], [2.0,1.5]]
-	# goal_positions = [[2.0, 0.0], [0.0, 2.0], [0.3, -2.0], [-1.0, -1.0]]
+	num_players = 4
+	urgency_levels = [2, 1, 1, 0] # agent 1 = emergency robot; agents 2, 3 = routine, equal priority
+	initial_states = [[-2.0, 0.0], [0.0, -2.2], [0.3, 2.0], [2.0,1.5]]
+	goal_positions = [[2.0, 0.0], [0.0, 2.0], [0.3, -2.0], [-1.0, -1.0]]
 	# initial_states = [[-2.0, 0.0], [0.0, -2.2], [0.3, 2.0], [1.0,-1.5]]
 	# goal_positions = [[2.0, 0.0], [0.0, 2.0], [0.3, -2.0], [-1.0, -1.5]]
 	# initial_states = [[-2.0, 0.0], [0.0, -2.2], [0.3, 2.0], [2.0,-0.5]]
@@ -83,7 +94,8 @@ function run_mpc(;
 		Δt,
 		planning_horizon,
 		v_max,
-		safety_radius,
+		safety_clearance,
+		urgency_clearance,
 	)
 
 	kkt_generators = Dict(
@@ -203,10 +215,22 @@ function run_mpc(;
 		println(
 			"[MPC step $(step)/$(num_mpc_steps)] status = $(status), kkt_error = $(round(kkt_error; sigdigits = 4)), solve_time = $(round(solve_time; sigdigits = 4))s ($(round(solve_hz; sigdigits = 4)) Hz)",
 		)
+		# On non-convergence, break kkt_error down by player/constraint/preference
+		# level (dynamics/v_max/safety vs. goal/corridor) so the cause is visible
+		# without a separate manual solve; skipped on :solved steps to keep the
+		# common-case log short.
+		if status != :solved
+			primal_x = x[1:sum(problem.primal_dims)]
+			Hospital.print_constraint_breakdown(problem, primal_x, θ, num_players)
+		end
 
 		step_tag_for_log = lpad(step, 3, '0')
 		open(joinpath(steps_dir, "step_$(step_tag_for_log)_console.log"), "w") do io
 			println(io, "MPC step $(step)/$(num_mpc_steps): status = $(status), kkt_error = $(kkt_error), solve_time = $(solve_time)s ($(solve_hz) Hz)")
+			if status != :solved
+				primal_x = x[1:sum(problem.primal_dims)]
+				Hospital.print_constraint_breakdown(problem, primal_x, θ, num_players; io)
+			end
 			println(io, "\nTiming summary (this step's solve only -- reset before each step, so this is NOT cumulative):")
 			show(io, Hospital.TO)
 			println(io)
@@ -252,7 +276,8 @@ function run_mpc(;
 			initial_states = current_states,
 			goal_positions,
 			urgency_levels,
-			safety_radius,
+			safety_clearance,
+			urgency_clearance,
 		)
 		Hospital.CairoMakie.xlims!(step_ax, fixed_xlim...)
 		Hospital.CairoMakie.ylims!(step_ax, fixed_ylim...)
@@ -284,7 +309,7 @@ function run_mpc(;
 		current_states = next_states
 	end
 
-	fig, ax = plot_mpc_trajectories(; closed_loop_positions, initial_states, goal_positions, urgency_levels, safety_radius)
+	fig, ax = plot_mpc_trajectories(; closed_loop_positions, initial_states, goal_positions, urgency_levels, safety_clearance, urgency_clearance)
 	Hospital.CairoMakie.xlims!(ax, fixed_xlim...)
 	Hospital.CairoMakie.ylims!(ax, fixed_ylim...)
 	Hospital.CairoMakie.save(joinpath(run_dir, "mpc_trajectories.pdf"), fig)
@@ -430,7 +455,7 @@ function shift_and_extend_warmstart(strategies, next_states, goal_positions, Δt
 	warmstart
 end
 
-function plot_mpc_trajectories(; closed_loop_positions, initial_states, goal_positions, urgency_levels, safety_radius = nothing)
+function plot_mpc_trajectories(; closed_loop_positions, initial_states, goal_positions, urgency_levels, safety_clearance = nothing, urgency_clearance = nothing)
 	num_players = length(closed_loop_positions)
 	palette = [:crimson, :dodgerblue, :seagreen, :darkorange, :purple]
 	colors = palette[mod1.(1:num_players, length(palette))]
@@ -476,24 +501,66 @@ function plot_mpc_trajectories(; closed_loop_positions, initial_states, goal_pos
 		push!(legend_labels, "Agent $(i) (urgency $(urgency_levels[i]))")
 	end
 
-	if !isnothing(safety_radius)
+	θ_circle = range(0, 2π; length = 100)
+
+	if !isnothing(safety_clearance)
 		"""
 		Physical no-overlap safety circle per player, centered at their *current*
-		(most recent) closed-loop position, radius = safety_radius[i] -- the
-		`hierarchical_safety_violation` clearance (see Hospital.jl); whether it's
-		actually enforced for a given ordered pair depends on urgency.
+		(most recent) closed-loop position, radius = safety_clearance/2 (see
+		Hospital.jl). `safety_clearance` is the full pairwise gap (diameter-
+		style, like `urgency_clearance`), not a per-agent radius — halving it
+		here is purely a plotting convenience. This floor is always
+		hard-enforced for every pair, regardless of urgency
+		(`shared_pairwise_collision_avoidance`).
 		"""
-		θ_circle = range(0, 2π; length = 100)
+		circle_radius = safety_clearance / 2
 		for i in 1:num_players
 			current_position = closed_loop_positions[i][end]
 			Hospital.CairoMakie.lines!(
 				ax,
-				current_position[1] .+ safety_radius[i] .* cos.(θ_circle),
-				current_position[2] .+ safety_radius[i] .* sin.(θ_circle);
+				current_position[1] .+ circle_radius .* cos.(θ_circle),
+				current_position[2] .+ circle_radius .* sin.(θ_circle);
 				color = colors[i],
 				linestyle = :dashdot,
 				linewidth = 1,
 			)
+		end
+	end
+
+	if !isnothing(urgency_clearance)
+		"""
+		Urgency-interference circle per player, centered at their *current*
+		(most recent) closed-loop position, radius = urgency_clearance/2 — same
+		diameter-style halving as the safety circle above. Unlike the safety
+		circle (uniform hard floor for every pair), this distance is
+		directional/tier-dependent: hard only against each player's single
+		highest-urgency neighbor (`safety_hard_violation`), soft (`safety_
+		margin_preference`) against every other higher-or-equal tier — read this
+		circle as "the distance this mechanism cares about", not a uniform
+		repulsion enforced identically against everyone.
+		"""
+		circle_radius = urgency_clearance / 2
+		for i in 1:num_players
+			current_position = closed_loop_positions[i][end]
+			Hospital.CairoMakie.lines!(
+				ax,
+				current_position[1] .+ circle_radius .* cos.(θ_circle),
+				current_position[2] .+ circle_radius .* sin.(θ_circle);
+				color = colors[i],
+				linestyle = :dot,
+				linewidth = 1,
+			)
+		end
+	end
+
+	if !isnothing(safety_clearance) || !isnothing(urgency_clearance)
+		if !isnothing(safety_clearance)
+			push!(legend_handles, Hospital.CairoMakie.LineElement(; color = :gray, linestyle = :dashdot))
+			push!(legend_labels, "Safety clearance")
+		end
+		if !isnothing(urgency_clearance)
+			push!(legend_handles, Hospital.CairoMakie.LineElement(; color = :gray, linestyle = :dot))
+			push!(legend_labels, "Urgency clearance")
 		end
 	end
 

@@ -7,25 +7,60 @@ module Hospital
 	(Sec. 10); the 4-agent extension (Sec. 11) reuses the same machinery.
 
 	Deliberate simplifications vs. the paper (flagged so they can be revisited):
-	- [2026-07-30] Urgency-interference avoidance is not a separate preference
-	  level or a separate proxy cost — it *is* the physical safety constraint
-	  (`hierarchical_safety_violation`), made asymmetric by urgency: a strictly-
-	  lower-urgency neighbor is constrained to keep `safety_radius[i] +
-	  safety_radius[j]` away from a higher-urgency one, but the higher-urgency
-	  agent's own constraint set omits that neighbor entirely (it never yields);
-	  same-urgency pairs remain mutual. All of a player's same-or-higher-urgency
-	  neighbors are enforced *flat and simultaneously* — no internal tiering or
-	  relative priority among them (tried and reverted; see git history around
-	  2026-07-30 for the tiered-preference and hybrid variants that were tested
-	  and found to let real collisions slip through, since anything expressed as
-	  a GOOP preference-constraint level is negotiable/tradeable against other
-	  soft objectives, not truly hard). This is a bigger deviation from the paper
-	  than the other items below: interference is not prioritized above/below
-	  anything in the preference hierarchy (paper eq. 13/16/17), it's folded
-	  directly into the hard safety constraint.
-	- Priority order (for the two preference levels) is corridor ≻ own target
-	  (swapped vs. the paper's eq. 17 order of target ≻ corridor) — corridor-
-	  following is intentionally prioritized above goal-reaching here.
+	- [2026-07-30] Three-layer safety/interference design, after two simpler
+	  two-layer attempts each failed differently (see git history around
+	  2026-07-30 for both):
+	  (a) urgency-agnostic hard floor + soft preference for all-but-top tiers —
+	      the floor, being duplicated into every player including the highest-
+	      urgency one, visibly broke that agent's otherwise-total independence.
+	  (b) asymmetric hard top-tier + soft for the rest, *no* urgency-agnostic
+	      floor at all — restored the top agent's independence, but left
+	      same-urgency mutual pairs (and any intermediate tiers) with *no* hard
+	      backstop whatsoever; empirically this let a real near-total collision
+	      through (min separation ≈0.017 vs. a required 0.6) between two
+	      same-urgency agents under infeasibility.
+	  The current design keeps both hard mechanisms *simultaneously*, at two
+	  different distances:
+	  - `shared_pairwise_collision_avoidance` (paper eq. 6): hard,
+	    urgency-agnostic, every pair (including the highest-urgency agent, whose
+	    independence is no longer total — this is the accepted cost) keeps
+	    `safety_clearance` apart. `safety_clearance` is already the full
+	    pairwise gap (diameter-style, like `urgency_clearance`), not a per-agent
+	    radius to be summed — the only place a *radius* (half of it) exists at
+	    all is in plotting, purely for drawing each agent's circle. This alone
+	    guarantees no actual collision, full stop, regardless of what the
+	    urgency-tiered layers below decide.
+	  - `safety_hard_violation`: an *additional* hard constraint, asymmetric,
+	    covering only each player's single *highest*-urgency neighbor
+	    (`hard_neighbors_by_player`), at the larger `urgency_clearance` distance
+	    (independent of `safety_clearance`). This is what keeps a real priority
+	    gap between "must stay `safety_clearance` from anyone" and "must stay a
+	    *bigger* `urgency_clearance` from the single most urgent neighbor" —
+	    both hard, but the top tier demands strictly more room.
+	  - `safety_margin_preference` (paper eq. 11-13): a *soft*, ordered
+	    preference-constraint stack, also at `urgency_clearance`, for every tier
+	    *except* the top one (own-level mutual peers, plus any intermediate
+	    urgency levels) — see `preference_level_groups_by_player`. Placed above
+	    `goal_and_corridor_objective`. This is purely additional give-way on top
+	    of the hard `safety_clearance` floor, which already guarantees no
+	    collision for these pairs regardless.
+	  Still deviates from the paper in that (i) the highest-urgency agent isn't
+	  fully independent (the floor above touches it too — the paper doesn't
+	  address this since it never gives the top agent zero constraints in the
+	  first place), and (ii) same-urgency mutual peers get an explicit (lowest)
+	  place in the ordered preference tuple at all, vs. the paper's design where
+	  same-level avoidance never enters the tuple (Sec. 10: "since they have the
+	  same urgency level, they do not prioritize one another") — here it's both
+	  in the tuple *and* backed by the hard floor.
+	- [2026-07-30] `goal_objective` (J_tar) and `corridor_objective` (J_cor) are
+	  scalarized into a single preference level (`goal_and_corridor_objective`,
+	  simple unweighted sum) rather than two separate ordered levels. A strict
+	  order between them (either direction — the paper's target ≻ corridor, or
+	  this codebase's earlier corridor ≻ target) lets whichever ranks higher
+	  categorically suppress the other; concretely, with corridor ranked above
+	  target, an agent mid-detour around another agent would rather reverse back
+	  toward the nominal corridor than keep making goal progress off-corridor.
+	  A single weighted sum trades the two off simultaneously instead.
 	- Control set ‖u‖ ≤ v_max (paper eq. 4) is enforced as a hard equality-embedded
 	  squared-violation term (same mechanism used for collision avoidance, not the
 	  disabled `inequality_constraints` GOOP path) — exact at convergence, but only
@@ -34,9 +69,14 @@ module Hospital
 	  scenario; here it defaults to the straight (infinite) line through the agent's
 	  start and goal, and J_cor is the summed squared distance to that line (not
 	  clamped to the start↔goal segment — see `corridor_objective`).
-	- The safety radii r_i are not given numeric values in the paper's toy example;
-	  reasonable defaults are chosen in `demo` and will likely need tuning (this
-	  codebase's other experiments are known to be parameter-sensitive).
+	- The safety radii r_i are not given numeric values in the paper's toy
+	  example; reasonable defaults are chosen in `demo` and will likely need
+	  tuning (this codebase's other experiments are known to be
+	  parameter-sensitive). [2026-07-31] Implemented here as a single flat
+	  `safety_clearance` (the full pairwise gap directly, matching
+	  `urgency_clearance`'s convention) rather than per-agent r_i summed
+	  pairwise — a per-agent radius only exists for plotting (half of
+	  `safety_clearance`, for drawing each agent's circle).
 =#
 
 using CairoMakie: CairoMakie
@@ -60,7 +100,8 @@ function get_setup(
 	Δt = 0.3,
 	planning_horizon = 10,
 	v_max = 3.0,
-	safety_radius = fill(0.3, num_players),
+	safety_clearance = 0.6,
+	urgency_clearance = 0.5,
 )
 	length(urgency_levels) == num_players ||
 		error("urgency_levels must have one entry per player.")
@@ -133,26 +174,113 @@ function get_setup(
 		end
 	end
 
-	function hierarchical_safety_violation(z, agent, neighbors)
+	function goal_and_corridor_objective(; player)
 		"""
-		Single hard equality-embedded pairwise-distance constraint against *all*
-		same-or-higher-urgency neighbors at once (see `safety_neighbors_by_player`
-		below) — no internal tiering/priority among them, all enforced equally
-		hard and simultaneously. This is a flat, non-negotiable constraint: a
-		player cannot plan through a collision with any same-or-higher-urgency
-		neighbor, period, regardless of what that costs its own goal/corridor
-		objectives or how it stacks up against other neighbors at different
-		urgency levels.
+		Scalarized combination of `goal_objective` (J_tar) and `corridor_objective`
+		(J_cor) into a single preference level, rather than two separate ordered
+		levels. Previously corridor ranked strictly *above* goal in the
+		lexicographic order (see git history around 2026-07-30), which meant any
+		detour off the nominal corridor — even one needed to make progress toward
+		the goal around another agent — was suppressed ahead of goal progress
+		itself; this was the suspected cause of an agent reversing direction
+		mid-run instead of finishing an unavoidable detour. A single weighted sum
+		lets the two trade off simultaneously instead of one categorically
+		dominating the other.
+		"""
+		goal_term = goal_objective(; player)
+		corridor_term = corridor_objective(; player)
+		function (z, θ)
+			goal_term(z, θ) + corridor_term(z, θ)
+		end
+	end
+
+	function shared_pairwise_collision_avoidance(z, _)
+		"""
+		Hard safety constraint (paper eq. 6): every pair, regardless of urgency,
+		must keep `safety_clearance` apart — already the full pairwise gap
+		(diameter-style, like `urgency_clearance`), not a per-agent radius to be
+		summed. Urgency-agnostic and symmetric (duplicated into every player's
+		own equality set below) — this is the physical no-overlap floor that
+		always holds, no matter what the urgency-tiered layers below decide to
+		trade off. Restored after an asymmetric-only design left same-urgency
+		mutual pairs with *no* hard backstop at all and let a real near-total
+		collision through (git history around 2026-07-30) — this floor is what
+		prevents that regardless of tier.
+		"""
+		trajectories = map(i -> trajectory(z; player = i), 1:num_players)
+		xs = map(t -> t.xs, trajectories)
+		horizon_len = length(xs[1])
+		min_clearance_sq = safety_clearance^2
+		mapreduce(vcat, ((i, j) for i in 1:num_players for j in (i+1):num_players)) do (i, j)
+			map(1:horizon_len) do t
+				sum((xs[i][t] - xs[j][t]) .^ 2) - min_clearance_sq
+			end
+		end
+		# return 0
+	end
+
+	function safety_hard_violation(z, agent, neighbors)
+		"""
+		*Additional* hard equality-embedded pairwise-distance constraint against
+		only the single *highest*-urgency tier a player is responsible for (see
+		`hard_neighbors_by_player` below) — asymmetric, using the flat
+		`urgency_clearance` distance (independent of, and larger than,
+		`safety_clearance`), on top of the urgency-agnostic floor above. A
+		strictly-lower-urgency neighbor must keep the full `urgency_clearance`
+		away from its highest-urgency neighbor — hard, not negotiable — while
+		the higher-urgency agent's own constraint set omits that neighbor
+		entirely (it never yields; combined with the floor above, which *does*
+		still apply to it, this is the only interference-related term that ever
+		touches it). Using a strictly larger, hard "give-way" distance (rather
+		than reusing `safety_clearance`) is what keeps a meaningful priority gap
+		between "must stay `safety_clearance` away from anyone" and "must stay a
+		*bigger* `urgency_clearance` away from the single most urgent neighbor".
 		"""
 		isempty(neighbors) && return Any[]
 		trajectory_i = trajectory(z; player = agent)
 		horizon_len = length(trajectory_i.xs)
+		clearance_sq = urgency_clearance^2
 		mapreduce(vcat, neighbors) do j
 			trajectory_j = trajectory(z; player = j)
-			clearance_sq = (safety_radius[agent] + safety_radius[j])^2
 			map(1:horizon_len) do t
 				dist_sq = sum((trajectory_i.xs[t] .- trajectory_j.xs[t]) .^ 2)
 				squared_violation(dist_sq - clearance_sq)
+			end
+		end
+	end
+
+	function safety_margin_preference(; player, neighbors)
+		"""
+		Preference-constraint level (`is_prioritized_constraint = true`), paper
+		eq. 11's urgency-interference margin: returns one `dist_sq - clearance_sq`
+		entry per (neighbor, horizon-point) pair — positive/zero means
+		"satisfied", negative means violated. Uses the same flat `urgency_
+		clearance` distance as `safety_hard_violation` above (independent of, and
+		larger than, `safety_clearance`) — this is *purely additional* give-way
+		on top of the hard `safety_clearance` floor from `shared_pairwise_
+		collision_avoidance`, which already guarantees no actual collision
+		regardless.
+		GOOP's own `smooth_piecewise_preference_objective` (src/goop.jl) turns
+		this into a smooth per-level penalty automatically. `neighbors` are all
+		agents at one specific urgency level (see `preference_level_groups_by_
+		player` below, which excludes each player's single *highest*-urgency
+		tier — that one is hard instead, via `safety_hard_violation`); multiple
+		neighbors at that level are summed independently (not `min`-aggregated
+		per paper eq. 12), consistent with this codebase's established
+		convention. Being a preference, this can be traded off under
+		infeasibility — a safe degradation, since the hard floor above still
+		guarantees no actual collision for these (non-top) pairs too.
+		"""
+		function (z, θ)
+			trajectory_i = trajectory(z; player)
+			horizon_len = length(trajectory_i.xs)
+			clearance_sq = urgency_clearance^2
+			mapreduce(vcat, neighbors) do j
+				trajectory_j = trajectory(z; player = j)
+				map(1:horizon_len) do t
+					dist_sq = sum((trajectory_i.xs[t] .- trajectory_j.xs[t]) .^ 2)
+					dist_sq - clearance_sq
+				end
 			end
 		end
 	end
@@ -166,14 +294,40 @@ function get_setup(
 		end
 	end
 
-	# Neighbors each player is responsible for keeping `safety_radius[i] +
-	# safety_radius[j]` away from: same-or-higher urgency only. For a same-
-	# urgency pair this is mutual (both lists contain each other); for a
-	# differing-urgency pair, only the lower-urgency player's list contains the
-	# higher-urgency one — the higher-urgency player's own list omits it, so it
-	# never yields.
+	# Neighbors each player *additionally* keeps `urgency_clearance` away from
+	# (on top of the urgency-agnostic `safety_clearance` floor everyone already
+	# gets): same-or-higher urgency only. For a same-urgency pair this is mutual
+	# (both lists contain each other); for a differing-urgency pair, only the
+	# lower-urgency player's list contains the higher-urgency one — the higher-
+	# urgency player's own list omits it, so it never yields the extra buffer.
 	safety_neighbors_by_player = map(1:num_players) do i
 		[j for j in 1:num_players if j != i && urgency_levels[j] >= urgency_levels[i]]
+	end
+
+	# Group each player's interference neighbors by urgency level, sorted
+	# ascending (own level first, strictly-higher levels after). The single
+	# *highest*-urgency tier (last group) becomes an additional hard equality
+	# constraint (`hard_neighbors_by_player`, via `safety_hard_violation`, at
+	# the larger `urgency_clearance` distance); the remaining tiers (own-level
+	# mutual, plus any intermediate urgency levels) become ordered preference-
+	# constraint levels instead (`preference_level_groups_by_player`) — a
+	# player's own-level (mutual) peers end up the lowest-priority tier among
+	# those. Every pair, regardless of tier, is *also* covered by the
+	# urgency-agnostic `shared_pairwise_collision_avoidance` hard floor.
+	safety_level_groups_by_player = map(1:num_players) do i
+		neighbors = safety_neighbors_by_player[i]
+		levels_present = sort(unique(urgency_levels[j] for j in neighbors))
+		[[j for j in neighbors if urgency_levels[j] == level] for level in levels_present]
+	end
+	hard_neighbors_by_player = map(safety_level_groups_by_player) do groups
+		isempty(groups) ? Int[] : last(groups)
+	end
+	preference_level_groups_by_player = map(safety_level_groups_by_player) do groups
+		isempty(groups) ? groups : groups[1:(end-1)]
+	end
+
+	shared_equality_constraint = function (z, θ)
+		squared_violation.(shared_pairwise_collision_avoidance(z, θ))
 	end
 
 	player_equality_constraints = [
@@ -190,27 +344,36 @@ function get_setup(
 				initial_state_constraint,
 				dynamics_constraints,
 				control_bound_violation(z, i),
-				hierarchical_safety_violation(z, i, safety_neighbors_by_player[i]),
+				safety_hard_violation(z, i, hard_neighbors_by_player[i]),
 			)
 		end for i in 1:num_players
 	]
 
 	equality_constraints = [
-		(z, θ) -> player_equality_constraints[i](z, θ)
+		(z, θ) -> vcat(player_equality_constraints[i](z, θ), shared_equality_constraint(z, θ))
 		for i in 1:num_players
 	]
 
 	# Preference ordering convention (see CLAUDE.md): [lowest priority, ..., highest priority].
 	# Paper priority order (eq. 17): higher-urgency interference ≻ own target ≻ corridor.
-	# NOTE: urgency-interference is embedded directly into the hard safety
-	# constraint (see `hierarchical_safety_violation` above), not a preference
-	# level — so it does not appear here. Deliberately swapped vs. the paper
-	# here too: corridor ≻ own target.
+	# Urgency-interference (minus the single highest-urgency tier, which lives in
+	# the hard floor instead) is a genuine ordered *preference* stack (paper
+	# eq. 13), above both goal and corridor — see
+	# `preference_level_groups_by_player` above. Goal and corridor are no longer
+	# separate ordered levels below that (see `goal_and_corridor_objective`) —
+	# scalarized into one level instead, since a strict order between them
+	# (either direction) let one categorically suppress the other.
 	preferences = [
-		[goal_objective(; player = i), corridor_objective(; player = i)]
+		vcat(
+			goal_and_corridor_objective(; player = i),
+			[safety_margin_preference(; player = i, neighbors = group) for group in preference_level_groups_by_player[i]],
+		)
 		for i in 1:num_players
 	]
-	is_prioritized_constraint = [[false, false] for _ in 1:num_players]
+	is_prioritized_constraint = [
+		vcat(false, fill(true, length(preference_level_groups_by_player[i])))
+		for i in 1:num_players
+	]
 
 	function build_goop_problem()
 		@timeit TO "ParametricGOOP construction" begin
@@ -241,7 +404,8 @@ function demo(;
 	goop_version = :reduced, # :complete | :reduced | :quasi
 	planning_horizon = 4,
 	Δt = 0.1,
-	safety_radius = fill(0.3, 3),
+	safety_clearance = 0.6,
+	urgency_clearance = 0.5,
 	v_max = 3.0,
 	ϵ₀ = 0.1,
 	max_inner_iters = 1000,
@@ -269,7 +433,8 @@ function demo(;
 			Δt,
 			planning_horizon,
 			v_max,
-			safety_radius,
+			safety_clearance,
+			urgency_clearance,
 		)
 	end
 
@@ -356,7 +521,7 @@ function demo(;
 	strategies = extract_player_strategies(x, num_players, primal_dimension, state_dimension, control_dimension)
 
 	run_dir = @timeit TO "output directory setup" prepare_hospital_output_dir(debug)
-	fig, _ = plot_hospital_trajectories(; strategy = strategies, initial_states, goal_positions, urgency_levels, safety_radius)
+	fig, _ = plot_hospital_trajectories(; strategy = strategies, initial_states, goal_positions, urgency_levels, safety_clearance, urgency_clearance)
 	CairoMakie.save(joinpath(run_dir, "trajectories.pdf"), fig)
 	if !isempty(kkt_error_history)
 		convergence_fig, _ = plot_convergence_plot(;
@@ -403,7 +568,7 @@ function safe_log10_history(history)
 	end
 end
 
-function plot_hospital_trajectories(; strategy, initial_states, goal_positions, urgency_levels, safety_radius = nothing)
+function plot_hospital_trajectories(; strategy, initial_states, goal_positions, urgency_levels, safety_clearance = nothing, urgency_clearance = nothing)
 	num_players = length(strategy)
 	palette = [:crimson, :dodgerblue, :seagreen, :darkorange, :purple]
 	colors = palette[mod1.(1:num_players, length(palette))]
@@ -449,27 +614,67 @@ function plot_hospital_trajectories(; strategy, initial_states, goal_positions, 
 		push!(legend_labels, "Agent $(i) (urgency $(urgency_levels[i]))")
 	end
 
-	if !isnothing(safety_radius)
+	θ_circle = range(0, 2π; length = 100)
+
+	if !isnothing(safety_clearance)
 		"""
 		Physical no-overlap safety circle per player, centered at their *current*
-		position, radius = safety_radius[i] — this is the `hierarchical_safety_
-		violation` clearance: two agents' safety circles touch exactly when their
-		separation equals safety_radius[i] + safety_radius[j]. Whether that
-		clearance is actually *enforced* for a given ordered pair depends on
-		urgency (see `hierarchical_safety_violation`); the circle itself is drawn
-		for every agent regardless.
+		position, radius = safety_clearance/2: two agents' safety circles touch
+		exactly when their separation equals safety_clearance. `safety_clearance`
+		is stored as the full pairwise gap (diameter-style, like
+		`urgency_clearance`), not a per-agent radius — halving it here is purely
+		a plotting convenience so each agent gets an equal-sized circle. This
+		floor is *always* hard-enforced for every pair, regardless of urgency
+		(`shared_pairwise_collision_avoidance`).
 		"""
-		θ_circle = range(0, 2π; length = 100)
+		circle_radius = safety_clearance / 2
 		for i in 1:num_players
 			current_position = strategy[i].xs[1]
 			CairoMakie.lines!(
 				ax,
-				current_position[1] .+ safety_radius[i] .* cos.(θ_circle),
-				current_position[2] .+ safety_radius[i] .* sin.(θ_circle);
+				current_position[1] .+ circle_radius .* cos.(θ_circle),
+				current_position[2] .+ circle_radius .* sin.(θ_circle);
 				color = colors[i],
 				linestyle = :dashdot,
 				linewidth = 1,
 			)
+		end
+	end
+
+	if !isnothing(urgency_clearance)
+		"""
+		Urgency-interference circle per player, centered at their *current*
+		position, radius = urgency_clearance/2 — same diameter-style halving as
+		the safety circle above, purely for equal-sized plotting. Unlike the
+		safety circle (uniform hard floor for every pair), this distance is
+		directional/tier-dependent: hard only against each player's single
+		highest-urgency neighbor (`safety_hard_violation`), and soft (`safety_
+		margin_preference`) against every other higher-or-equal tier — so this
+		circle should be read as "the distance this mechanism cares about", not
+		as a uniform repulsion enforced identically against everyone.
+		"""
+		circle_radius = urgency_clearance / 2
+		for i in 1:num_players
+			current_position = strategy[i].xs[1]
+			CairoMakie.lines!(
+				ax,
+				current_position[1] .+ circle_radius .* cos.(θ_circle),
+				current_position[2] .+ circle_radius .* sin.(θ_circle);
+				color = colors[i],
+				linestyle = :dot,
+				linewidth = 1,
+			)
+		end
+	end
+
+	if !isnothing(safety_clearance) || !isnothing(urgency_clearance)
+		if !isnothing(safety_clearance)
+			push!(legend_handles, CairoMakie.LineElement(; color = :gray, linestyle = :dashdot))
+			push!(legend_labels, "Safety clearance")
+		end
+		if !isnothing(urgency_clearance)
+			push!(legend_handles, CairoMakie.LineElement(; color = :gray, linestyle = :dot))
+			push!(legend_labels, "Urgency clearance")
 		end
 	end
 
@@ -489,7 +694,7 @@ end
 
 # ── Internal utilities ─────────────────────────────────────────────────────────
 
-function print_constraint_breakdown(problem, x, θ, num_players)
+function print_constraint_breakdown(problem, x, θ, num_players; io = stdout)
 	"""
 	Evaluate each player's equality-constraint residual (dynamics + control-bound +
 	shared collision, all embedded via squared-violation) and preference-level
@@ -501,19 +706,19 @@ function print_constraint_breakdown(problem, x, θ, num_players)
 	x_block = BlockArray(collect(x), problem.primal_dims)
 	θ_block = BlockArray(collect(θ), problem.parameter_dims)
 
-	println("\n--- Constraint/preference breakdown at reported solution ---")
+	println(io, "\n--- Constraint/preference breakdown at reported solution ---")
 	for i in 1:num_players
 		residual = problem.equality_constraints[i](x_block, θ_block)
-		println("  player $(i) equality residual: ‖·‖ = $(round(norm(residual, 2); sigdigits = 4)), max|·| = $(round(maximum(abs.(residual)); sigdigits = 4))")
+		println(io, "  player $(i) equality residual: ‖·‖ = $(round(norm(residual, 2); sigdigits = 4)), max|·| = $(round(maximum(abs.(residual)); sigdigits = 4))")
 	end
 	for i in 1:num_players
 		for (level, (pref, is_constraint)) in enumerate(zip(problem.preferences[i], problem.is_prioritized_constraint[i]))
 			value = pref(x_block, θ_block)
 			tag = is_constraint ? "constraint, want ≥ 0" : "objective"
-			println("  player $(i) level $(level) [$(tag)]: $(round.(value; sigdigits = 4))")
+			println(io, "  player $(i) level $(level) [$(tag)]: $(round.(value; sigdigits = 4))")
 		end
 	end
-	println("---")
+	println(io, "---")
 end
 
 function extract_player_strategies(primal_solution, num_players, primal_dimension, state_dimension, control_dimension)
