@@ -30,11 +30,13 @@ const PRIMAL_WARMSTART_MODES = (
 
 function run_mpc(;
 	total_time = 5.0,
-	Δt = 0.05,
-	planning_horizon = 40,
+	Δt = 0.1,
+	planning_horizon = 20,
 	v_max = 1,
 	safety_clearance = 0.5,
 	urgency_clearance = 0.8,
+	safety_as_preference = false, # [2026-07-31] opt-in test mode: see Hospital.jl's `safety_clearance_preference`
+	urgency_top_as_preference = true, # [2026-08-01] default as of empirical test; see Hospital.jl's `hard_neighbors_by_player`
 	# :reduced is the default. Note: it hits a FastDifferentiation codegen bug
 	# (UndefVarError on a numbered temp variable) once the number of preference
 	# levels gets large enough — it recursively embeds each level's stationarity
@@ -54,7 +56,7 @@ function run_mpc(;
 	kkt_codegen = :fast_differentiation,
 	fd_codegen_chunk_size = 128, # bounds RuntimeGeneratedFunction size for :fast_differentiation codegen
 	make_gif = true, # combine the per-step plan plots into an animated GIF after the run
-	gif_fps = 20,
+	gif_fps = 10,
 	warmstart_speed_scale = nothing, # per-player scale on warmstart speed; defaults to 0.5 (of v_max) for every player
 	dual_warmstart = :primal_only,
 	primal_warmstart = :shift,
@@ -96,6 +98,8 @@ function run_mpc(;
 		v_max,
 		safety_clearance,
 		urgency_clearance,
+		safety_as_preference,
+		urgency_top_as_preference,
 	)
 
 	kkt_generators = Dict(
