@@ -37,6 +37,7 @@ function run_mpc(;
 	urgency_clearance = 0.8,
 	safety_as_preference = false, # [2026-07-31] opt-in test mode: see Hospital.jl's `safety_clearance_preference`
 	urgency_top_as_preference = true, # [2026-08-01] default as of empirical test; see Hospital.jl's `hard_neighbors_by_player`
+	control_minimization = false, # [2026-08-03] toggles the lowest-priority control_objective level on/off
 	# :reduced is the default. Note: it hits a FastDifferentiation codegen bug
 	# (UndefVarError on a numbered temp variable) once the number of preference
 	# levels gets large enough — it recursively embeds each level's stationarity
@@ -100,6 +101,7 @@ function run_mpc(;
 		urgency_clearance,
 		safety_as_preference,
 		urgency_top_as_preference,
+		control_minimization,
 	)
 
 	kkt_generators = Dict(
@@ -219,15 +221,6 @@ function run_mpc(;
 		println(
 			"[MPC step $(step)/$(num_mpc_steps)] status = $(status), kkt_error = $(round(kkt_error; sigdigits = 4)), solve_time = $(round(solve_time; sigdigits = 4))s ($(round(solve_hz; sigdigits = 4)) Hz)",
 		)
-		# On non-convergence, break kkt_error down by player/constraint/preference
-		# level (dynamics/v_max/safety vs. goal/corridor) so the cause is visible
-		# without a separate manual solve; skipped on :solved steps to keep the
-		# common-case log short.
-		if status != :solved
-			primal_x = x[1:sum(problem.primal_dims)]
-			Hospital.print_constraint_breakdown(problem, primal_x, θ, num_players)
-		end
-
 		step_tag_for_log = lpad(step, 3, '0')
 		open(joinpath(steps_dir, "step_$(step_tag_for_log)_console.log"), "w") do io
 			println(io, "MPC step $(step)/$(num_mpc_steps): status = $(status), kkt_error = $(kkt_error), solve_time = $(solve_time)s ($(solve_hz) Hz)")
@@ -317,6 +310,9 @@ function run_mpc(;
 	Hospital.CairoMakie.xlims!(ax, fixed_xlim...)
 	Hospital.CairoMakie.ylims!(ax, fixed_ylim...)
 	Hospital.CairoMakie.save(joinpath(run_dir, "mpc_trajectories.pdf"), fig)
+
+	kkt_fig, _ = plot_kkt_error_history(step_kkt_errors, step_statuses)
+	Hospital.CairoMakie.save(joinpath(run_dir, "kkt_error_history.pdf"), kkt_fig)
 
 	Hospital.JLD2.save_object(
 		joinpath(run_dir, "mpc_solution.jld2"),
@@ -576,6 +572,49 @@ function plot_mpc_trajectories(; closed_loop_positions, initial_states, goal_pos
 		tellheight = false,
 		tellwidth = false,
 		halign = :left,
+		valign = :top,
+	)
+
+	(figure, ax)
+end
+
+"""
+	plot_kkt_error_history(step_kkt_errors, step_statuses)
+
+`kkt_error` vs. MPC step, log-scaled (values span orders of magnitude across a
+run — failed steps in particular can be 100-1000x a solved step's). Points are
+colored by `step_statuses` (green = solved, red = failed) so convergence
+trouble is visible at a glance without cross-referencing the console log.
+"""
+function plot_kkt_error_history(step_kkt_errors, step_statuses)
+	figure = Hospital.serif_figure()
+	ax = Hospital.CairoMakie.Axis(
+		figure[1, 1];
+		xlabel = "MPC step",
+		ylabel = "kkt_error",
+		yscale = log10,
+		xgridvisible = false,
+		ygridvisible = false,
+	)
+
+	steps = 1:length(step_kkt_errors)
+	Hospital.CairoMakie.lines!(ax, steps, step_kkt_errors; color = (:gray, 0.5), linewidth = 1)
+	colors = [status === :solved ? :seagreen : :crimson for status in step_statuses]
+	Hospital.CairoMakie.scatter!(ax, steps, step_kkt_errors; color = colors, markersize = 8)
+
+	legend_handles = [
+		Hospital.CairoMakie.MarkerElement(; color = :seagreen, marker = :circle),
+		Hospital.CairoMakie.MarkerElement(; color = :crimson, marker = :circle),
+	]
+	legend_labels = ["solved", "failed"]
+	Hospital.CairoMakie.Legend(
+		figure[1, 1],
+		legend_handles,
+		legend_labels;
+		framevisible = false,
+		tellheight = false,
+		tellwidth = false,
+		halign = :right,
 		valign = :top,
 	)
 

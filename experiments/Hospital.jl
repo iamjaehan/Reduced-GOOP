@@ -129,6 +129,7 @@ function get_setup(
 	urgency_clearance = 0.5,
 	safety_as_preference = false, # [2026-07-31] opt-in test mode: see `safety_clearance_preference`
 	urgency_top_as_preference = true, # [2026-08-01] default as of empirical test; see `hard_neighbors_by_player` below
+	control_minimization = true, # [2026-08-03] toggles the lowest-priority `control_objective` level on/off
 )
 	length(urgency_levels) == num_players ||
 		error("urgency_levels must have one entry per player.")
@@ -442,8 +443,13 @@ function get_setup(
 	# separate ordered levels below that (see `goal_and_corridor_objective`) —
 	# scalarized into one level instead, since a strict order between them
 	# (either direction) let one categorically suppress the other.
+	# [2026-08-03] `control_objective` sits below even that, as the absolute
+	# lowest-priority level — a pure tie-breaker (not in the paper) that only
+	# matters once every higher-priority level is already satisfied. Toggle
+	# with `control_minimization`.
 	preferences = [
 		vcat(
+			control_minimization ? [control_objective(; player = i)] : Function[],
 			goal_and_corridor_objective(; player = i),
 			[safety_margin_preference(; player = i, neighbors = group) for group in preference_level_groups_by_player[i]],
 			safety_as_preference ? [safety_clearance_preference(; player = i)] : Function[],
@@ -452,6 +458,7 @@ function get_setup(
 	]
 	is_prioritized_constraint = [
 		vcat(
+			control_minimization ? [false] : Bool[],
 			false,
 			fill(true, length(preference_level_groups_by_player[i])),
 			safety_as_preference ? [true] : Bool[],
@@ -492,6 +499,7 @@ function demo(;
 	urgency_clearance = 0.5,
 	safety_as_preference = false,
 	urgency_top_as_preference = true,
+	control_minimization = true,
 	v_max = 3.0,
 	ϵ₀ = 0.1,
 	max_inner_iters = 1000,
@@ -523,6 +531,7 @@ function demo(;
 			urgency_clearance,
 			safety_as_preference,
 			urgency_top_as_preference,
+			control_minimization,
 		)
 	end
 
