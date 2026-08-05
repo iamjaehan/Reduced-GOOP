@@ -173,10 +173,25 @@ function get_setup(
 	end
 
 	function control_objective(; player)
-		"Control-effort regularizer (matches Intersection.jl/robotic_arm_core.jl's convention): lowest-priority tie-breaker, not in the paper."
-		function (z, _)
+		"""
+		[2026-08-04] Control-effort regularizer, restricted to the component of
+		`u` *perpendicular* to the fixed start→goal direction — same cross-
+		product projection `corridor_objective` uses on the position offset,
+		applied here to the control vector instead. Penalizes only lateral
+		("sideways") control effort; movement directly toward the goal is left
+		completely unpenalized, so this can never fight goal-reaching the way an
+		isotropic ‖u‖² regularizer would. Lowest-priority tie-breaker, not in the
+		paper (previously isotropic; see git history around 2026-08-03).
+		"""
+		function (z, θ)
 			(; us) = trajectory(z; player)
-			sum(sum(u .^ 2) for u in us)
+			(; initial_state, goal_position) = unflatten_parameters(θ[Block(player)])
+			segment = goal_position .- initial_state
+			segment_length_sq = sum(segment .^ 2) + 1e-9
+			sum(us) do u
+				cross = segment[1] * u[2] - segment[2] * u[1]
+				cross^2 / segment_length_sq
+			end
 		end
 	end
 
