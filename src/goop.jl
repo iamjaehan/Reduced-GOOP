@@ -660,6 +660,8 @@ function generate_slacked_reduced_kkt_system(
 		stationarity_offset = sum(length, (x, s, Σ, Λ, Γ))
 		innermost_stationarity_dual_dims =
 			stationarity_offset .+ innermost_stationarity_dual_offsets
+		# 1.Innermost_penultimate_stationarity_dual_dims 애들도 추가해서 빼줘야함. (last mode 확인을 위해)	
+		# 2. last mode => :all_except_innermost_penultimate_stationarity
 	end
 
 	@timeit TO "Jacobian / KKT construction" BuildGOOPKKTSystem(
