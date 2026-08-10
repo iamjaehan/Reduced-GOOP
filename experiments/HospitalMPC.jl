@@ -21,7 +21,6 @@ const DUAL_WARMSTART_MODES = (
 	:primal_only,
 	:equality_duals,
 	:all_except_innermost_stationarity,
-	:all_except_innermost_penultimate_stationarity
 )
 
 const PRIMAL_WARMSTART_MODES = (
@@ -406,16 +405,11 @@ function build_receding_warmstart(shifted_primal, previous_z, kkt_system, mode::
 	if mode === :equality_duals
 		dims = kkt_system.equality_constraint_dual_dims
 		warmstart[dims] .= previous_z[dims]
-	else if mode == :all_except_innermost_stationarity
+	else
 		# Carry all equality/stationarity duals except those tied to the innermost level.
 		dims = kkt_system.all_equality_stationarity_dual_dims
 		warmstart[dims] .= previous_z[dims]
 		warmstart[kkt_system.innermost_stationarity_dual_dims] .= zero(T)
-	else
-		# Carry all equality/stationarity duals except those tied to the innermost level and penultimate level.
-		dims = kkt_system.all_equality_stationarity_dual_dims
-		warmstart[dims] .= previous_z[dims]
-		warmstart[kkt_system.innermost_penultimate_stationarity_dual_dims] .= zero(T)
 	end
 	warmstart
 end
