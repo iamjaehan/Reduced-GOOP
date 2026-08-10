@@ -16,6 +16,7 @@ module HospitalMPC
 
 include(joinpath(@__DIR__, "Hospital.jl"))
 using .Hospital
+include(joinpath(@__DIR__, "export_dispatch_viz_json.jl"))
 
 const DUAL_WARMSTART_MODES = (
 	:primal_only,
@@ -330,6 +331,20 @@ function run_mpc(;
 			"dual_warmstart" => dual_warmstart,
 		),
 	)
+	json = dispatch_viz_json(;
+		dt = Δt,
+		safety_clearance,
+		urgency_clearance,
+		urgency_levels,
+		initial_states,
+		goal_positions,
+		statuses = step_statuses,
+		positions = closed_loop_positions,
+	)
+	open(joinpath(run_dir, "trajectory_data.json"), "w") do f
+		write(f, json)
+	end
+
 	println("Saved MPC closed-loop trajectory to $(run_dir) (per-step solves in $(steps_dir))")
 
 	make_gif && _build_mpc_animation(steps_dir, run_dir; fps = gif_fps)
