@@ -493,6 +493,9 @@ function run_mpc(;
 	kkt_fig, _ = plot_kkt_error_history(step_kkt_errors, step_statuses)
 	Hospital.CairoMakie.save(joinpath(run_dir, "kkt_error_history.pdf"), kkt_fig)
 
+	hz_fig, _ = plot_solve_hz_history(step_solve_hz, step_statuses)
+	Hospital.CairoMakie.save(joinpath(run_dir, "solve_hz_history.pdf"), hz_fig)
+
 	Hospital.JLD2.save_object(
 		joinpath(run_dir, "mpc_solution.jld2"),
 		Dict(
@@ -794,6 +797,51 @@ function plot_kkt_error_history(step_kkt_errors, step_statuses)
 	Hospital.CairoMakie.lines!(ax, steps, step_kkt_errors; color = (:gray, 0.5), linewidth = 1)
 	colors = [status === :solved ? :seagreen : :crimson for status in step_statuses]
 	Hospital.CairoMakie.scatter!(ax, steps, step_kkt_errors; color = colors, markersize = 8)
+
+	legend_handles = [
+		Hospital.CairoMakie.MarkerElement(; color = :seagreen, marker = :circle),
+		Hospital.CairoMakie.MarkerElement(; color = :crimson, marker = :circle),
+	]
+	legend_labels = ["solved", "failed"]
+	Hospital.CairoMakie.Legend(
+		figure[1, 1],
+		legend_handles,
+		legend_labels;
+		framevisible = false,
+		tellheight = false,
+		tellwidth = false,
+		halign = :right,
+		valign = :top,
+	)
+
+	(figure, ax)
+end
+
+"""
+	plot_solve_hz_history(step_solve_hz, step_statuses)
+
+Solve rate (1/solve_time, Hz) vs. MPC step, log-scaled (values span orders of
+magnitude across a run — the first, compile-triggering step is ~0.03 Hz while
+later warm-started solved steps can exceed 900 Hz). Points are colored by
+`step_statuses` (green = solved, red = failed), mirroring
+`plot_kkt_error_history`'s convention, so solve-time trouble can be read
+alongside convergence trouble without cross-referencing the console log.
+"""
+function plot_solve_hz_history(step_solve_hz, step_statuses)
+	figure = Hospital.serif_figure()
+	ax = Hospital.CairoMakie.Axis(
+		figure[1, 1];
+		xlabel = "MPC step",
+		ylabel = "solve rate (Hz)",
+		yscale = log10,
+		xgridvisible = false,
+		ygridvisible = false,
+	)
+
+	steps = 1:length(step_solve_hz)
+	Hospital.CairoMakie.lines!(ax, steps, step_solve_hz; color = (:gray, 0.5), linewidth = 1)
+	colors = [status === :solved ? :seagreen : :crimson for status in step_statuses]
+	Hospital.CairoMakie.scatter!(ax, steps, step_solve_hz; color = colors, markersize = 8)
 
 	legend_handles = [
 		Hospital.CairoMakie.MarkerElement(; color = :seagreen, marker = :circle),
