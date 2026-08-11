@@ -1,0 +1,37 @@
+MPC step 16/50: status = failed, kkt_error = 0.008584082674427146, solve_time = 0.060259458s (16.59490531760176 Hz)
+
+--- Constraint/preference breakdown at reported solution ---
+  player 1 equality residual: ‖·‖ = 0.002887, max|·| = 0.0006881
+  player 2 equality residual: ‖·‖ = 0.002895, max|·| = 0.001285
+  player 3 equality residual: ‖·‖ = 0.002409, max|·| = 0.001201
+  player 4 equality residual: ‖·‖ = 0.0005283, max|·| = 0.0005134
+  player 1 level 1 [objective]: 0.3048
+  player 2 level 1 [objective]: 2.817
+  player 2 level 2 [constraint, want ≥ 0]: [0.2944, 0.04972, -0.01984, -0.03675, -0.08758, -0.1084, -0.1249, -0.1282, -0.1152, -0.07982, -0.0009736, 0.1493, 0.3832, 0.7424, 0.9918, 1.183, 1.36, 1.593, 1.89, 2.252]
+  player 3 level 1 [objective]: 3.099
+  player 3 level 2 [constraint, want ≥ 0]: [0.457, 0.2491, 0.001807, 0.01549, 0.03539, 0.02925, -0.04996, -0.08179, -0.1084, -0.1245, -0.1283, -0.1174, -0.08686, -0.06661, -0.01834, 0.1592, 0.2974, 0.4804, 0.7102, 0.9886]
+  player 4 level 1 [objective]: 4.082
+  player 4 level 2 [constraint, want ≥ 0]: [3.582, 3.318, 3.372, 3.291, 3.52, 3.491, 3.148, 2.71, 2.134, 1.807, 1.603, 1.532, 1.394, 1.234, 0.8298, 0.5063, 0.2411, 0.06997, -0.069, -0.1196, 0.1807, 0.2203, 0.2929, 0.2627, 0.2294, 0.1581, 0.04238, 0.1186, 0.1376, 0.1477, 0.3053, 0.3236, 0.2719, 0.1428, 0.02035, 0.01276, -0.04374, -0.08757, -0.1224, -0.1351]
+  player 4 level 3 [constraint, want ≥ 0]: [2.855, 2.581, 2.322, 2.06, 1.771, 1.395, 0.9714, 0.6124, 0.2528, 0.09708, -0.0457, -0.06647, -0.06162, -0.05726, -0.07533, -0.1365, -0.1452, -0.098, 0.07772, 0.3279]
+---
+
+Timing summary (this step's solve only -- reset before each step, so this is NOT cumulative):
+─────────────────────────────────────────────────────────────────────────────────────────────
+                                                    Time                    Allocations      
+                                           ───────────────────────   ────────────────────────
+             Tot / % measured:                 60.8ms /  99.1%           70.4MiB /  98.8%    
+
+Section                            ncalls     time    %tot     avg     alloc    %tot      avg
+─────────────────────────────────────────────────────────────────────────────────────────────
+inner iteration loop                   99   60.0ms   99.6%   606μs   67.4MiB   97.0%   698KiB
+  Newton step / linear solve           99   27.3ms   45.3%   276μs   2.69MiB    3.9%  27.8KiB
+    KLU refactorization                99   24.7ms   40.9%   249μs   2.68MiB    3.9%  27.7KiB
+  line search                         198   27.1ms   45.0%   137μs   60.2MiB   86.7%   312KiB
+    residual evaluation             2.87k   22.6ms   37.6%  7.90μs   60.2MiB   86.7%  21.5KiB
+  Jacobian evaluation                  99   3.66ms    6.1%  37.0μs   2.43MiB    3.5%  25.1KiB
+  residual evaluation                  99    847μs    1.4%  8.56μs   2.08MiB    3.0%  21.5KiB
+  KKT system assembly                  99    653μs    1.1%  6.60μs   1.55KiB    0.0%    16.0B
+  iterate update and bookkeeping      198    211μs    0.4%  1.07μs     0.00B    0.0%    0.00B
+  regularization                       99   2.46μs    0.0%  24.8ns     0.00B    0.0%    0.00B
+solver initialization                   1    234μs    0.4%   234μs   2.07MiB    3.0%  2.07MiB
+─────────────────────────────────────────────────────────────────────────────────────────────

@@ -1,0 +1,22 @@
+MPC step 33/50: status = solved, kkt_error = 0.0019301652409504705, solve_time = 0.004260583s (234.70966297335363 Hz)
+
+Timing summary (this step's solve only -- reset before each step, so this is NOT cumulative):
+─────────────────────────────────────────────────────────────────────────────────────────────
+                                                    Time                    Allocations      
+                                           ───────────────────────   ────────────────────────
+             Tot / % measured:                 4.38ms /  97.0%           5.42MiB /  99.5%    
+
+Section                            ncalls     time    %tot     avg     alloc    %tot      avg
+─────────────────────────────────────────────────────────────────────────────────────────────
+inner iteration loop                    9   4.03ms   94.9%   448μs   3.32MiB   61.6%   378KiB
+  Newton step / linear solve            9   3.08ms   72.6%   343μs   2.68MiB   49.6%   304KiB
+    KLU refactorization                 9   2.84ms   66.9%   316μs   2.67MiB   49.6%   304KiB
+  Jacobian evaluation                   9    554μs   13.0%  61.6μs    226KiB    4.1%  25.1KiB
+  line search                          18    169μs    4.0%  9.40μs    238KiB    4.3%  13.2KiB
+    residual evaluation                11   92.7μs    2.2%  8.42μs    237KiB    4.3%  21.5KiB
+  residual evaluation                   9    122μs    2.9%  13.6μs    194KiB    3.5%  21.5KiB
+  KKT system assembly                   9   60.8μs    1.4%  6.75μs      144B    0.0%    16.0B
+  iterate update and bookkeeping       18   19.0μs    0.4%  1.06μs     0.00B    0.0%    0.00B
+  regularization                        9    583ns    0.0%  64.8ns     0.00B    0.0%    0.00B
+solver initialization                   1    218μs    5.1%   218μs   2.07MiB   38.4%  2.07MiB
+─────────────────────────────────────────────────────────────────────────────────────────────
