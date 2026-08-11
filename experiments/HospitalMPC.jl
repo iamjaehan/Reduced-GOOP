@@ -32,7 +32,7 @@ const PRIMAL_WARMSTART_MODES = (
 function run_mpc(;
 	total_time = 5.0,
 	Δt = 0.1,
-	planning_horizon = 10,
+	planning_horizon = 20,
 	v_max = 1,
 	safety_clearance = 0.5,
 	urgency_clearance = 0.8,
