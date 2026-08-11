@@ -12,6 +12,20 @@ module HospitalMPC
 	change step to step), since (re)compiling the symbolic KKT system is by far
 	the most expensive part of a single solve (order 15-20s here) and the
 	problem structure itself never changes between steps.
+
+	[2026-08-10] `run_mpc` is split into two reusable pieces so a Monte Carlo
+	sweep (`HospitalMC.jl`) can reuse the same compiled KKT system across many
+	trials instead of paying the ~15-30s symbolic compile per trial:
+	- `build_hospital_mpc_context`: problem setup + KKT compile + solver
+	  options (everything that only depends on scenario *structure* — player
+	  count, urgency levels, dimensions — not on a specific initial/goal
+	  position instance).
+	- `run_closed_loop`: one closed-loop receding-horizon simulation given an
+	  already-built context and a specific `initial_states`/`goal_positions`
+	  instance. `save_step_outputs = false` skips the per-step PDF/JLD2/console
+	  log (kept for `run_mpc`'s single-run diagnostics) for fast sweeps.
+	`run_mpc` itself is unchanged externally — same signature, same files
+	written — it's now a thin wrapper around these two.
 =#
 
 include(joinpath(@__DIR__, "Hospital.jl"))
@@ -28,6 +42,344 @@ const PRIMAL_WARMSTART_MODES = (
 	:shift,
 	:straight_line,
 )
+
+"""
+	default_scenario()
+
+The 4-agent hospital-corridor scenario `run_mpc` solves by default (agent 1 =
+emergency robot, agents 2/3 = mid-urgency routine tasks, agent 4 = lowest
+urgency). Factored out so `HospitalMC.jl`'s Monte Carlo sweep can perturb the
+same base `initial_states`/`goal_positions` that `run_mpc` uses, rather than
+duplicating the numbers and risking drift.
+"""
+function default_scenario()
+	num_players = 4
+	urgency_levels = [2, 1, 1, 0] # agent 1 = emergency robot; agents 2, 3 = routine, equal priority
+	initial_states = [[-2.0, 0.0], [0.0, -2.2], [0.3, 2.0], [2.0, 1.5]]
+	goal_positions = [[2.0, 0.0], [0.0, 2.0], [0.3, -2.0], [-1.0, -1.0]]
+	(; num_players, urgency_levels, initial_states, goal_positions)
+end
+
+"""
+	build_hospital_mpc_context(; num_players, urgency_levels, Δt, planning_horizon, v_max,
+		safety_clearance, urgency_clearance, safety_as_preference, urgency_top_as_preference,
+		control_minimization, goop_version, max_inner_iters, verbose, linear_solver,
+		kkt_backend, kkt_codegen, fd_codegen_chunk_size)
+
+Build the GOOP problem, compile its KKT system, and assemble solver options —
+everything that depends only on scenario *structure*, not on a specific
+initial/goal position instance. This is the expensive (~15-30s) part of a
+solve; build it once and reuse the returned context across every MPC step
+(`run_mpc`) or every Monte Carlo trial (`HospitalMC.run_mc`).
+"""
+function build_hospital_mpc_context(;
+	num_players,
+	urgency_levels,
+	Δt,
+	planning_horizon,
+	v_max,
+	safety_clearance,
+	urgency_clearance,
+	safety_as_preference,
+	urgency_top_as_preference,
+	control_minimization,
+	goop_version,
+	max_inner_iters,
+	verbose,
+	linear_solver,
+	kkt_backend,
+	kkt_codegen,
+	fd_codegen_chunk_size,
+)
+	(; problem, flatten_parameters, state_dimension, control_dimension) = Hospital.get_setup(
+		num_players;
+		urgency_levels,
+		Δt,
+		planning_horizon,
+		v_max,
+		safety_clearance,
+		urgency_clearance,
+		safety_as_preference,
+		urgency_top_as_preference,
+		control_minimization,
+	)
+
+	kkt_generators = Dict(
+		:complete => Hospital.ReducedGOOP.generate_slacked_complete_kkt_system,
+		:reduced  => Hospital.ReducedGOOP.generate_slacked_reduced_kkt_system,
+		:quasi    => Hospital.ReducedGOOP.generate_slacked_quasi_kkt_system,
+	)
+	GOOP_kkt_generator = get(kkt_generators, goop_version, nothing)
+	isnothing(GOOP_kkt_generator) && error("Unknown GOOP version: $(goop_version)")
+
+	symbolic_backends = Dict(
+		:symbolics => Hospital.ReducedGOOP.SymbolicTracingUtils.SymbolicsBackend(),
+		:fast_differentiation => Hospital.ReducedGOOP.SymbolicTracingUtils.FastDifferentiationBackend(),
+	)
+	backend = get(symbolic_backends, kkt_backend, nothing)
+	isnothing(backend) && error("Unknown KKT tracing backend: $(kkt_backend)")
+
+	@info "Building KKT system ($(kkt_backend) backend, $(kkt_codegen) codegen)..."
+	GOOP_kkt_system = GOOP_kkt_generator(
+		problem;
+		backend,
+		backend_options = (;),
+		codegen = kkt_codegen,
+		fd_codegen_chunk_size,
+	)
+	println("[MPC] KKT Dimension: ", GOOP_kkt_system.kkt_dimension)
+
+	primal_dimension = (state_dimension + control_dimension) * planning_horizon
+
+	options = Hospital.ReducedGOOP.InteriorPointOptions(;
+		tol = 3e-3,
+		η₀ = 5e-5,
+		ϵ₀ = 0.1,
+		max_inner_iters,
+		max_outer_iters = 1,
+		tightening_rate = 1.2,
+		loosening_rate = 3.0,
+		min_stepsize = 1e-20,
+		linesearch = :backtracking,
+		record_convergence = false,
+		record_condition_number = false,
+		eta_retry_growth = 0.3,
+		tsvd_threshold = 0.0,
+		use_marquardt_scaling = (linear_solver == :svd),
+		linear_solver,
+		verbose,
+	)
+
+	(;
+		problem,
+		flatten_parameters,
+		GOOP_kkt_system,
+		options,
+		primal_dimension,
+		state_dimension,
+		control_dimension,
+		num_players,
+		planning_horizon,
+		Δt,
+		v_max,
+	)
+end
+
+"""
+	run_closed_loop(context; initial_states, goal_positions, urgency_levels, num_mpc_steps,
+		warmstart_speed_scale = nothing, dual_warmstart = :primal_only, primal_warmstart = :shift,
+		save_step_outputs = true, steps_dir = nothing, fixed_xlim = nothing, fixed_ylim = nothing,
+		safety_clearance = nothing, urgency_clearance = nothing)
+
+Run one closed-loop receding-horizon simulation using an already-built
+`context` (`build_hospital_mpc_context`) and a specific `initial_states`/
+`goal_positions` instance. Applies only the first planned control each step,
+advances the true state, and re-plans from there.
+
+When `save_step_outputs = true` (default), writes the same per-step
+`step_*_plan.pdf`/`step_*.jld2`/`step_*_console.log` files under `steps_dir`
+as before this function was split out of `run_mpc` (`steps_dir`,
+`fixed_xlim`, `fixed_ylim`, `safety_clearance`, `urgency_clearance` are then
+required). When `false`, only the numeric closed-loop trajectory is produced
+— for fast Monte Carlo sweeps where per-step plots aren't needed.
+"""
+function run_closed_loop(
+	context;
+	initial_states,
+	goal_positions,
+	urgency_levels,
+	num_mpc_steps,
+	warmstart_speed_scale = nothing,
+	dual_warmstart = :primal_only,
+	primal_warmstart = :shift,
+	save_step_outputs = true,
+	steps_dir = nothing,
+	fixed_xlim = nothing,
+	fixed_ylim = nothing,
+	safety_clearance = nothing,
+	urgency_clearance = nothing,
+)
+	dual_warmstart in DUAL_WARMSTART_MODES || throw(
+		ArgumentError(
+			"Unknown dual_warmstart mode $(dual_warmstart); expected one of " *
+			"$(join(DUAL_WARMSTART_MODES, ", ")).",
+		),
+	)
+	primal_warmstart in PRIMAL_WARMSTART_MODES || throw(
+		ArgumentError(
+			"Unknown primal_warmstart mode $(primal_warmstart); expected one of " *
+			"$(join(PRIMAL_WARMSTART_MODES, ", ")).",
+		),
+	)
+	if save_step_outputs
+		isnothing(steps_dir) && error("steps_dir is required when save_step_outputs=true.")
+		isnothing(fixed_xlim) && error("fixed_xlim is required when save_step_outputs=true.")
+		isnothing(fixed_ylim) && error("fixed_ylim is required when save_step_outputs=true.")
+	end
+
+	(;
+		problem,
+		flatten_parameters,
+		GOOP_kkt_system,
+		options,
+		primal_dimension,
+		state_dimension,
+		control_dimension,
+		num_players,
+		planning_horizon,
+		Δt,
+		v_max,
+	) = context
+
+	total_equality_stationarity_dual_count =
+		length(GOOP_kkt_system.all_equality_stationarity_dual_dims)
+	selected_dual_count = if dual_warmstart === :primal_only
+		0
+	elseif dual_warmstart === :equality_duals
+		length(GOOP_kkt_system.equality_constraint_dual_dims)
+	else
+		total_equality_stationarity_dual_count -
+		length(GOOP_kkt_system.innermost_stationarity_dual_dims)
+	end
+	println(
+		"[MPC] dual warm-start mode: $(dual_warmstart) " *
+		"($(selected_dual_count)/$(total_equality_stationarity_dual_count) " *
+		"equality/stationarity dual coordinates carried between steps)",
+	)
+
+	speed_scale = something(warmstart_speed_scale, fill(0.5, num_players))
+	current_states = [collect(p) for p in initial_states]
+	z₀ = Hospital.build_straight_line_warmstart(
+		num_players,
+		planning_horizon,
+		initial_states,
+		goal_positions,
+		Δt;
+		v_max,
+		speed_scale,
+	)
+
+	closed_loop_positions = [[collect(initial_states[i])] for i in 1:num_players]
+	closed_loop_controls = [Vector{Float64}[] for _ in 1:num_players]
+	step_statuses = Symbol[]
+	step_kkt_errors = Float64[]
+	step_solve_hz = Float64[]
+
+	z = z₀
+	for step in 1:num_mpc_steps
+		θ = vcat(
+			(
+				flatten_parameters(; initial_state = current_states[i], goal_position = goal_positions[i])
+				for i in 1:num_players
+			)...,
+		)
+
+		Hospital.reset_timer!(Hospital.TO)
+		solve_time = @elapsed output = Hospital.ReducedGOOP.solve(
+			Hospital.ReducedGOOP.InteriorPoint(),
+			GOOP_kkt_system,
+			θ;
+			z₀ = z,
+			options,
+		)
+		(; status, x, z, kkt_error) = output
+		solve_hz = 1 / solve_time
+		push!(step_statuses, status)
+		push!(step_kkt_errors, kkt_error)
+		push!(step_solve_hz, solve_hz)
+		println(
+			"[MPC step $(step)/$(num_mpc_steps)] status = $(status), kkt_error = $(round(kkt_error; sigdigits = 4)), solve_time = $(round(solve_time; sigdigits = 4))s ($(round(solve_hz; sigdigits = 4)) Hz)",
+		)
+
+		strategies = Hospital.extract_player_strategies(
+			x,
+			num_players,
+			primal_dimension,
+			state_dimension,
+			control_dimension,
+		)
+
+		next_states = map(1:num_players) do i
+			Hospital.single_integrator_2d_step(current_states[i], strategies[i].us[1]; Δt)
+		end
+
+		applied_controls = [collect(strategies[i].us[1]) for i in 1:num_players]
+		for i in 1:num_players
+			push!(closed_loop_positions[i], collect(next_states[i]))
+			push!(closed_loop_controls[i], applied_controls[i])
+		end
+
+		if save_step_outputs
+			step_tag_for_log = lpad(step, 3, '0')
+			open(joinpath(steps_dir, "step_$(step_tag_for_log)_console.log"), "w") do io
+				println(io, "MPC step $(step)/$(num_mpc_steps): status = $(status), kkt_error = $(kkt_error), solve_time = $(solve_time)s ($(solve_hz) Hz)")
+				if status != :solved
+					primal_x = x[1:sum(problem.primal_dims)]
+					Hospital.print_constraint_breakdown(problem, primal_x, θ, num_players; io)
+				end
+				println(io, "\nTiming summary (this step's solve only -- reset before each step, so this is NOT cumulative):")
+				show(io, Hospital.TO)
+				println(io)
+			end
+
+			step_tag = lpad(step, 3, '0')
+			Hospital.JLD2.save_object(
+				joinpath(steps_dir, "step_$(step_tag).jld2"),
+				Dict(
+					"step" => step,
+					"status" => status,
+					"kkt_error" => kkt_error,
+					"solve_time" => solve_time,
+					"solve_hz" => solve_hz,
+					"current_state" => current_states,
+					"next_state" => next_states,
+					"applied_control" => applied_controls,
+					"planned_strategies" => strategies,
+					"theta" => θ,
+				),
+			)
+
+			step_fig, step_ax = Hospital.plot_hospital_trajectories(;
+				strategy = strategies,
+				initial_states = current_states,
+				goal_positions,
+				urgency_levels,
+				safety_clearance,
+				urgency_clearance,
+			)
+			Hospital.CairoMakie.xlims!(step_ax, fixed_xlim...)
+			Hospital.CairoMakie.ylims!(step_ax, fixed_ylim...)
+			Hospital.CairoMakie.save(joinpath(steps_dir, "step_$(step_tag)_plan.pdf"), step_fig)
+		end
+
+		shifted_primal = if primal_warmstart === :shift
+			shift_and_extend_warmstart(
+				strategies,
+				next_states,
+				goal_positions,
+				Δt,
+				v_max,
+				planning_horizon,
+				num_players,
+				speed_scale,
+			)
+		else
+			Hospital.build_straight_line_warmstart(
+				num_players,
+				planning_horizon,
+				next_states,
+				goal_positions,
+				Δt;
+				v_max,
+				speed_scale,
+			)
+		end
+		z = build_receding_warmstart(shifted_primal, z, GOOP_kkt_system, dual_warmstart)
+		current_states = next_states
+	end
+
+	(; closed_loop_positions, closed_loop_controls, step_statuses, step_kkt_errors, step_solve_hz)
+end
 
 function run_mpc(;
 	total_time = 5.0,
@@ -75,25 +427,14 @@ function run_mpc(;
 			"$(join(PRIMAL_WARMSTART_MODES, ", ")).",
 		),
 	)
-	# num_players = 3
-	# urgency_levels = [1, 0, 0] # agent 1 = emergency robot; agents 2, 3 = routine, equal priority
-	# initial_states = [[-1.8, 0.0], [0.0, -2.2], [0.3, 2.0]]
-	# goal_positions = [[2.0, 0.0], [0.0, 2.0], [0.3, -2.0]]
 
-	num_players = 4
-	urgency_levels = [2, 1, 1, 0] # agent 1 = emergency robot; agents 2, 3 = routine, equal priority
-	initial_states = [[-2.0, 0.0], [0.0, -2.2], [0.3, 2.0], [2.0,1.5]]
-	goal_positions = [[2.0, 0.0], [0.0, 2.0], [0.3, -2.0], [-1.0, -1.0]]
-	# initial_states = [[-2.0, 0.0], [0.0, -2.2], [0.3, 2.0], [1.0,-1.5]]
-	# goal_positions = [[2.0, 0.0], [0.0, 2.0], [0.3, -2.0], [-1.0, -1.5]]
-	# initial_states = [[-2.0, 0.0], [0.0, -2.2], [0.3, 2.0], [2.0,-0.5]]
-	# goal_positions = [[2.0, 0.0], [0.0, 2.0], [0.3, -2.0], [-2.0, -0.5]]
+	(; num_players, urgency_levels, initial_states, goal_positions) = default_scenario()
 
 	num_mpc_steps = round(Int, total_time / Δt)
 	num_mpc_steps > 0 || error("total_time / Δt must be at least 1.")
 
-	(; problem, flatten_parameters, state_dimension, control_dimension) = Hospital.get_setup(
-		num_players;
+	context = build_hospital_mpc_context(;
+		num_players,
 		urgency_levels,
 		Δt,
 		planning_horizon,
@@ -103,87 +444,15 @@ function run_mpc(;
 		safety_as_preference,
 		urgency_top_as_preference,
 		control_minimization,
-	)
-
-	kkt_generators = Dict(
-		:complete => Hospital.ReducedGOOP.generate_slacked_complete_kkt_system,
-		:reduced  => Hospital.ReducedGOOP.generate_slacked_reduced_kkt_system,
-		:quasi    => Hospital.ReducedGOOP.generate_slacked_quasi_kkt_system,
-	)
-	GOOP_kkt_generator = get(kkt_generators, goop_version, nothing)
-	isnothing(GOOP_kkt_generator) && error("Unknown GOOP version: $(goop_version)")
-
-	symbolic_backends = Dict(
-		:symbolics => Hospital.ReducedGOOP.SymbolicTracingUtils.SymbolicsBackend(),
-		:fast_differentiation => Hospital.ReducedGOOP.SymbolicTracingUtils.FastDifferentiationBackend(),
-	)
-	backend = get(symbolic_backends, kkt_backend, nothing)
-	isnothing(backend) && error("Unknown KKT tracing backend: $(kkt_backend)")
-
-	@info "Building KKT system once for $(num_mpc_steps) MPC steps ($(total_time)s at Δt=$(Δt)), $(kkt_backend) backend, $(kkt_codegen) codegen..."
-	GOOP_kkt_system = GOOP_kkt_generator(
-		problem;
-		backend,
-		backend_options = (;),
-		codegen = kkt_codegen,
+		goop_version,
+		max_inner_iters,
+		verbose,
+		linear_solver,
+		kkt_backend,
+		kkt_codegen,
 		fd_codegen_chunk_size,
 	)
-	println("[MPC] KKT Dimension: ", GOOP_kkt_system.kkt_dimension)
-
-	total_equality_stationarity_dual_count =
-		length(GOOP_kkt_system.all_equality_stationarity_dual_dims)
-	selected_dual_count = if dual_warmstart === :primal_only
-		0
-	elseif dual_warmstart === :equality_duals
-		length(GOOP_kkt_system.equality_constraint_dual_dims)
-	else
-		total_equality_stationarity_dual_count -
-		length(GOOP_kkt_system.innermost_stationarity_dual_dims)
-	end
-	println(
-		"[MPC] dual warm-start mode: $(dual_warmstart) " *
-		"($(selected_dual_count)/$(total_equality_stationarity_dual_count) " *
-		"equality/stationarity dual coordinates carried between steps)",
-	)
-
-	primal_dimension = (state_dimension + control_dimension) * planning_horizon
-
-	options = Hospital.ReducedGOOP.InteriorPointOptions(;
-		tol = 3e-3,
-		η₀ = 5e-5,
-		ϵ₀ = 0.1,
-		max_inner_iters,
-		max_outer_iters = 1,
-		tightening_rate = 1.2,
-		loosening_rate = 3.0,
-		min_stepsize = 1e-20,
-		linesearch = :backtracking,
-		record_convergence = false,
-		record_condition_number = false,
-		eta_retry_growth = 0.3,
-		tsvd_threshold = 0.0,
-		use_marquardt_scaling = (linear_solver == :svd),
-		linear_solver,
-		verbose,
-	)
-
-	speed_scale = something(warmstart_speed_scale, fill(0.5, num_players))
-	current_states = [collect(p) for p in initial_states]
-	z₀ = Hospital.build_straight_line_warmstart(
-		num_players,
-		planning_horizon,
-		initial_states,
-		goal_positions,
-		Δt;
-		v_max,
-		speed_scale,
-	)
-
-	closed_loop_positions = [[collect(initial_states[i])] for i in 1:num_players]
-	closed_loop_controls = [Vector{Float64}[] for _ in 1:num_players]
-	step_statuses = Symbol[]
-	step_kkt_errors = Float64[]
-	step_solve_hz = Float64[]
+	@info "Solving $(num_mpc_steps) MPC steps ($(total_time)s at Δt=$(Δt))..."
 
 	run_dir = Hospital.prepare_hospital_output_dir(debug)
 	steps_dir = joinpath(run_dir, "steps")
@@ -198,114 +467,23 @@ function run_mpc(;
 	fixed_xlim = (minimum(p[1] for p in all_points) - margin, maximum(p[1] for p in all_points) + margin)
 	fixed_ylim = (minimum(p[2] for p in all_points) - margin, maximum(p[2] for p in all_points) + margin)
 
-	for step in 1:num_mpc_steps
-		θ = vcat(
-			(
-				flatten_parameters(; initial_state = current_states[i], goal_position = goal_positions[i])
-				for i in 1:num_players
-			)...,
-		)
-
-		Hospital.reset_timer!(Hospital.TO)
-		solve_time = @elapsed output = Hospital.ReducedGOOP.solve(
-			Hospital.ReducedGOOP.InteriorPoint(),
-			GOOP_kkt_system,
-			θ;
-			z₀,
-			options,
-		)
-		(; status, x, z, kkt_error) = output
-		solve_hz = 1 / solve_time
-		push!(step_statuses, status)
-		push!(step_kkt_errors, kkt_error)
-		push!(step_solve_hz, solve_hz)
-		println(
-			"[MPC step $(step)/$(num_mpc_steps)] status = $(status), kkt_error = $(round(kkt_error; sigdigits = 4)), solve_time = $(round(solve_time; sigdigits = 4))s ($(round(solve_hz; sigdigits = 4)) Hz)",
-		)
-		step_tag_for_log = lpad(step, 3, '0')
-		open(joinpath(steps_dir, "step_$(step_tag_for_log)_console.log"), "w") do io
-			println(io, "MPC step $(step)/$(num_mpc_steps): status = $(status), kkt_error = $(kkt_error), solve_time = $(solve_time)s ($(solve_hz) Hz)")
-			if status != :solved
-				primal_x = x[1:sum(problem.primal_dims)]
-				Hospital.print_constraint_breakdown(problem, primal_x, θ, num_players; io)
-			end
-			println(io, "\nTiming summary (this step's solve only -- reset before each step, so this is NOT cumulative):")
-			show(io, Hospital.TO)
-			println(io)
-		end
-
-		strategies = Hospital.extract_player_strategies(
-			x,
-			num_players,
-			primal_dimension,
-			state_dimension,
-			control_dimension,
-		)
-
-		next_states = map(1:num_players) do i
-			Hospital.single_integrator_2d_step(current_states[i], strategies[i].us[1]; Δt)
-		end
-
-		applied_controls = [collect(strategies[i].us[1]) for i in 1:num_players]
-		for i in 1:num_players
-			push!(closed_loop_positions[i], collect(next_states[i]))
-			push!(closed_loop_controls[i], applied_controls[i])
-		end
-
-		step_tag = lpad(step, 3, '0')
-		Hospital.JLD2.save_object(
-			joinpath(steps_dir, "step_$(step_tag).jld2"),
-			Dict(
-				"step" => step,
-				"status" => status,
-				"kkt_error" => kkt_error,
-				"solve_time" => solve_time,
-				"solve_hz" => solve_hz,
-				"current_state" => current_states,
-				"next_state" => next_states,
-				"applied_control" => applied_controls,
-				"planned_strategies" => strategies,
-				"theta" => θ,
-			),
-		)
-
-		step_fig, step_ax = Hospital.plot_hospital_trajectories(;
-			strategy = strategies,
-			initial_states = current_states,
+	(; closed_loop_positions, closed_loop_controls, step_statuses, step_kkt_errors, step_solve_hz) =
+		run_closed_loop(
+			context;
+			initial_states,
 			goal_positions,
 			urgency_levels,
+			num_mpc_steps,
+			warmstart_speed_scale,
+			dual_warmstart,
+			primal_warmstart,
+			save_step_outputs = true,
+			steps_dir,
+			fixed_xlim,
+			fixed_ylim,
 			safety_clearance,
 			urgency_clearance,
 		)
-		Hospital.CairoMakie.xlims!(step_ax, fixed_xlim...)
-		Hospital.CairoMakie.ylims!(step_ax, fixed_ylim...)
-		Hospital.CairoMakie.save(joinpath(steps_dir, "step_$(step_tag)_plan.pdf"), step_fig)
-
-		shifted_primal = if primal_warmstart === :shift
-			shift_and_extend_warmstart(
-				strategies,
-				next_states,
-				goal_positions,
-				Δt,
-				v_max,
-				planning_horizon,
-				num_players,
-				speed_scale,
-			)
-		else
-			Hospital.build_straight_line_warmstart(
-				num_players,
-				planning_horizon,
-				next_states,
-				goal_positions,
-				Δt;
-				v_max,
-				speed_scale,
-			)
-		end
-		z₀ = build_receding_warmstart(shifted_primal, z, GOOP_kkt_system, dual_warmstart)
-		current_states = next_states
-	end
 
 	fig, ax = plot_mpc_trajectories(; closed_loop_positions, initial_states, goal_positions, urgency_levels, safety_clearance, urgency_clearance)
 	Hospital.CairoMakie.xlims!(ax, fixed_xlim...)
